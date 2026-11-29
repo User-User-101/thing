@@ -26,6 +26,15 @@
 // that runs this script (default: panel-data.json next to the script; change it with
 // PANEL_DATA=/some/path.json). Passwords are stored only as a SHA-256 hash.
 //
+// SHARED FILES (NEW, stored on supabase.com):
+//   Every file uploaded to the shared store is visible to EVERYONE on this server. You can
+//   upload from the web page (section 6) or the API at any time, whatever mode (AI or OS) the
+//   panel is in and whatever is on screen. In OS mode, the "browser" app and the terminal
+//   commands browse / publish / pull / unpublish let people search and read everything.
+//   API (all need the pass header):  GET /api/shared?q=text   GET /api/shared/NAME
+//                                    POST /api/shared {name,content,by}   DELETE /api/shared/NAME
+//   Needs SUPABASE_URL and SUPABASE_KEY (service_role key) - see the SQL at the SHARED FILES section.
+//
 // Setup:
 //   npm install express
 //   node panel-text-keyboard.js                 (Node 18+ required; uses fetch)
@@ -961,6 +970,164 @@ function fsMove(t, from, to) {
   return null;
 }
 
+// ======================= SHARED FILES (Supabase) =======================
+//
+// Everything in this table is public to every panel on this server: anyone can read it,
+// the author (same password) can overwrite or delete their own files.
+//
+// 1) In Supabase: Project Settings -> API -> copy the "Project URL" and the "service_role" key.
+//    (The service_role key is a SECRET. It only lives on this server, never in the web page.)
+// 2) Supabase -> SQL Editor -> run this once:
+//
+//   create table if not exists public.shared_files (
+//     id          bigint generated always as identity primary key,
+//     name        text not null unique,
+//     content     text not null default '',
+//     size        integer not null default 0,
+//     author_id   text not null,
+//     author_name text not null default 'anon',
+//     created_at  timestamptz not null default now(),
+//     updated_at  timestamptz not null default now()
+//   );
+//   create index if not exists shared_files_updated_idx on public.shared_files (updated_at desc);
+//   alter table public.shared_files enable row level security;   -- no policies: only this server can use it
+//
+// 3) Start the server with:
+//      SUPABASE_URL=https://xxxx.supabase.co SUPABASE_KEY=eyJ... node panel-text.js
+//    (SUPABASE_SERVICE_ROLE_KEY and SUPABASE_TABLE are also understood.)
+
+const SUPABASE_URL = String(process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
+const SUPABASE_KEY = String(process.env.SUPABASE_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+const SUPABASE_TABLE = String(process.env.SUPABASE_TABLE || 'shared_files').trim();
+const SHARED_MAX_FILE_CHARS = 20000;   // per shared file
+const SHARED_MAX_PER_AUTHOR = 50;      // files one password may keep online
+const SHARED_LIST_LIMIT = 200;
+const SHARED_TIMEOUT_MS = 10000;
+const SHARED_COOLDOWN_MS = 1000;       // minimum time between two uploads from one password
+
+const sharedConfigured = () => !!(SUPABASE_URL && SUPABASE_KEY);
+const sharedLastWrite = new Map();     // author id -> time of last upload
+
+class SharedError extends Error {
+  constructor(message, status) { super(message); this.status = status || 500; }
+}
+
+// Shared names follow the same rule as local file names, so any shared file can be pulled
+// into the OS filesystem. Spaces become '-'.
+function sharedName(raw) {
+  const n = String(raw === undefined || raw === null ? '' : raw).trim().toLowerCase().replace(/\s+/g, '-');
+  return validName(n) ? n : '';
+}
+
+function sharedAuthorId(t) {
+  return crypto.createHash('sha256').update('panel-author:' + t.password).digest('hex').slice(0, 32);
+}
+
+function sharedAuthorName(raw) {
+  return String(raw === undefined || raw === null ? '' : raw).replace(/[^A-Za-z0-9._ -]/g, '').trim().slice(0, 24) || 'anon';
+}
+
+// One call to Supabase's REST API (PostgREST). Throws SharedError.
+async function sbRequest(method, query, body, prefer) {
+  if (!sharedConfigured()) {
+    throw new SharedError('Shared files are off: the server needs SUPABASE_URL and SUPABASE_KEY.', 503);
+  }
+  const headers = { apikey: SUPABASE_KEY, Authorization: 'Bearer ' + SUPABASE_KEY };
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (prefer) headers.Prefer = prefer;
+  let r;
+  try {
+    r = await fetch(SUPABASE_URL + '/rest/v1/' + encodeURIComponent(SUPABASE_TABLE) + query, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(SHARED_TIMEOUT_MS),
+    });
+  } catch (e) {
+    throw new SharedError('Could not reach Supabase: ' + (e.message || e), 502);
+  }
+  const text = await r.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch (_) { /* not JSON */ }
+  if (!r.ok) {
+    const msg = (data && (data.message || data.error)) || ('Supabase said ' + r.status);
+    throw new SharedError(String(msg).slice(0, 200), r.status === 409 ? 409 : 502);
+  }
+  return data;
+}
+
+const SHARED_LIST_COLS = 'id,name,author_name,author_id,size,created_at,updated_at';
+
+// List (and optionally search) shared files. Content is never sent in a list.
+async function sharedList(t, q) {
+  const me = sharedAuthorId(t);
+  let query = '?select=' + SHARED_LIST_COLS + '&order=updated_at.desc&limit=' + SHARED_LIST_LIMIT;
+  const term = String(q === undefined || q === null ? '' : q).replace(/[^A-Za-z0-9._ -]/g, '').trim().slice(0, 40);
+  if (term) {
+    const pat = '*' + term.replace(/ +/g, '*') + '*';
+    query += '&or=' + encodeURIComponent('(name.ilike.' + pat + ',content.ilike.' + pat + ')');
+  }
+  const rows = (await sbRequest('GET', query)) || [];
+  return rows.map((r) => ({
+    id: r.id, name: r.name, by: r.author_name, size: r.size,
+    created_at: r.created_at, updated_at: r.updated_at, mine: r.author_id === me,
+  }));
+}
+
+async function sharedGet(t, rawName) {
+  const name = sharedName(rawName);
+  if (!name) throw new SharedError('Bad file name.', 400);
+  const rows = (await sbRequest('GET', '?name=eq.' + encodeURIComponent(name) + '&select=*&limit=1')) || [];
+  if (!rows.length) throw new SharedError('No shared file called ' + name + '.', 404);
+  const r = rows[0];
+  return {
+    id: r.id, name: r.name, by: r.author_name, size: r.size, content: r.content,
+    created_at: r.created_at, updated_at: r.updated_at, mine: r.author_id === sharedAuthorId(t),
+  };
+}
+
+// Upload a new file, or overwrite one of your own. Returns { name, size, updated }.
+async function sharedPut(t, rawName, content, by) {
+  const name = sharedName(rawName);
+  if (!name) throw new SharedError('Bad file name (use a-z 0-9 . _ - ; max 24 characters).', 400);
+  const text = String(content === undefined || content === null ? '' : content).replace(/\r\n?/g, '\n');
+  if (text.length > SHARED_MAX_FILE_CHARS) {
+    throw new SharedError('File too big (max ' + SHARED_MAX_FILE_CHARS + ' characters).', 413);
+  }
+  const me = sharedAuthorId(t);
+  const now = Date.now();
+  if (now - (sharedLastWrite.get(me) || 0) < SHARED_COOLDOWN_MS) {
+    throw new SharedError('Slow down: one upload per second.', 429);
+  }
+  sharedLastWrite.set(me, now);
+
+  const authorName = sharedAuthorName(by);
+  const existing = (await sbRequest('GET', '?name=eq.' + encodeURIComponent(name) + '&select=id,author_id&limit=1')) || [];
+  if (existing.length) {
+    if (existing[0].author_id !== me) throw new SharedError('The name "' + name + '" is taken by someone else. Pick another name.', 409);
+    const patch = { content: text, size: text.length, updated_at: new Date().toISOString() };
+    if (String(by === undefined || by === null ? '' : by).trim()) patch.author_name = authorName;   // keep the old display name if none given
+    await sbRequest('PATCH', '?id=eq.' + existing[0].id, patch, 'return=minimal');
+    return { name, size: text.length, updated: true };
+  }
+  const mine = (await sbRequest('GET', '?author_id=eq.' + me + '&select=id&limit=' + (SHARED_MAX_PER_AUTHOR + 1))) || [];
+  if (mine.length >= SHARED_MAX_PER_AUTHOR) {
+    throw new SharedError('You already have ' + SHARED_MAX_PER_AUTHOR + ' shared files. Delete one first.', 403);
+  }
+  await sbRequest('POST', '', { name, content: text, size: text.length, author_id: me, author_name: authorName }, 'return=minimal');
+  return { name, size: text.length, updated: false };
+}
+
+async function sharedDelete(t, rawName) {
+  const name = sharedName(rawName);
+  if (!name) throw new SharedError('Bad file name.', 400);
+  const rows = (await sbRequest('GET', '?name=eq.' + encodeURIComponent(name) + '&select=id,author_id&limit=1')) || [];
+  if (!rows.length) throw new SharedError('No shared file called ' + name + '.', 404);
+  if (rows[0].author_id !== sharedAuthorId(t)) throw new SharedError('Only the person who uploaded "' + name + '" can delete it.', 403);
+  await sbRequest('DELETE', '?id=eq.' + rows[0].id, undefined, 'return=minimal');
+  return { name };
+}
+
 // ======================= AI CHAT (OS app) =======================
 
 // Ask the AI for the OS "ai chat" app. Draws "thinking...", then the reply (or an error
@@ -1035,6 +1202,7 @@ const APPS = [
   { id: 'term', name: 'terminal' },
   { id: 'edit', name: 'text edit' },
   { id: 'files', name: 'files' },
+  { id: 'web', name: 'browser' },
   { id: 'clok', name: 'clock' },
   { id: 'dice', name: 'dice' },
   { id: 'games', name: 'games' },
@@ -1077,11 +1245,15 @@ const AI_DRAFT_MAX = 300;
 const HIST_MAX = 20;
 const DICE_SIDES = [4, 6, 8, 10, 12, 20, 100];
 
-const newTerm = () => ({ buf: '', out: null, page: 0, cwd: '/', hist: [], histIdx: -1 });
+const newTerm = () => ({ buf: '', out: null, page: 0, cwd: '/', hist: [], histIdx: -1, busy: false, asyncGen: 0 });
 const newEditor = () => ({ path: null, text: '', dirty: false, saveAs: null, scroll: null, returnTo: 'menu', notice: '' });
 const newFiles = () => ({ cwd: '/', cursor: 0, newName: null, notice: '' });
 const newGames = () => ({ screen: 'menu', cursor: 0, g: null });
 const newAi = () => ({ shown: false, text: '', draft: '', notice: '' });
+const newWeb = () => ({
+  view: 'list', items: [], cursor: 0, query: '', typing: null, loading: false, notice: '',
+  gen: 0, name: '', by: '', text: '', page: 0, exitArm: 0,
+});
 
 function makeOS() {
   return {
@@ -1098,6 +1270,7 @@ function makeOS() {
     clock: { showDate: false, use24h: true },
     dice: { side: 1, result: null },
     ai: newAi(),
+    web: newWeb(),
     games: newGames(),
   };
 }
@@ -1252,6 +1425,21 @@ function osRows(t) {
     case 'games':
       return gamesRows(t);
 
+    case 'web': {
+      const w = os.web;
+      if (w.typing !== null) return tailRows('search: ' + w.typing + '_', INPUT_ROWS);
+      if (w.notice) return wrapWords(w.notice);
+      if (w.view === 'read') {
+        const v = pagedRows(w.text || '(empty)', w.page, (p, n) => fit(w.name + ' ' + p + '/' + n));
+        w.page = v.page;
+        return v.rows;
+      }
+      if (!w.items.length) return ['(nothing)'];
+      w.cursor = Math.min(Math.max(w.cursor, 0), w.items.length - 1);
+      const e = w.items[w.cursor];
+      return layoutRows('▶ ' + e.name + '\nby ' + e.by + ' ' + (w.cursor + 1) + '/' + w.items.length);
+    }
+
     case 'ai': {
       const ai = os.ai;
       if (ai.notice) return wrapWords(ai.notice);
@@ -1285,6 +1473,7 @@ function osPower(t, on) {
   os.clock = { showDate: false, use24h: true };
   os.dice = { side: 1, result: null };
   os.ai = newAi();
+  os.web = newWeb();
   if (on) {
     os.bootedAt = Date.now();
     redrawOS(t);
@@ -1327,6 +1516,9 @@ const USAGE = {
   add: 'add a b', sub: 'sub a b', mul: 'mul a b', div: 'div a b', mod: 'mod a b', pow: 'pow a b',
   upper: 'upper text', reverse: 'reverse text', len: 'len text',
   clear: 'clear', exit: 'exit to menu', off: 'power off',
+  browse: 'browse [text] (open shared files, search)', shared: 'same as browse',
+  publish: 'publish file [name] (share with everyone)', pull: 'pull name [file] (copy shared file to you)',
+  unpublish: 'unpublish name (remove your shared file)',
 };
 
 // One row each (16 columns). "help cmd" shows the usage of one command.
@@ -1334,10 +1526,29 @@ const HELP_TEXT = [
   'ls cd pwd cat', 'mkdir touch rm', 'cp mv write', 'append edit wc',
   'head tail find', 'grep tree df', 'run history', 'echo time date',
   'ver about sys', 'uptime whoami', 'rand roll flip', 'add sub mul div',
-  'mod pow upper', 'reverse len', 'clear exit off', 'help cmd = usage',
+  'mod pow upper', 'reverse len', 'clear exit off', 'browse publish', 'pull unpublish', 'help cmd = usage',
 ].join('\n');
 
-const NO_SCRIPT = new Set(['run', 'edit', 'open', 'nano', 'exit', 'off', 'clear', 'cls']);
+const NO_SCRIPT = new Set(['run', 'edit', 'open', 'nano', 'exit', 'off', 'clear', 'cls',
+  'browse', 'shared', 'publish', 'pull', 'unpublish']);
+
+// Run a shared-files job (it talks to Supabase, so it takes a moment). The terminal shows
+// 'working...' and ignores keys until the answer arrives, then shows it.
+const WORKING = 'working...';
+function termAsync(t, work) {
+  const tm = t.os.term;
+  const my = ++tm.asyncGen;
+  tm.busy = true;
+  Promise.resolve(work).then((r) => r, (e) => 'err: ' + shortErr(e)).then((out) => {
+    if (tm.asyncGen !== my) return;
+    tm.busy = false;
+    if (t.mode !== 'os' || !t.os.power || t.os.app !== 'term' || t.os.term !== tm || tm.out !== WORKING) return;
+    tm.out = String(out);
+    tm.page = 0;
+    redrawOS(t);
+  });
+  return WORKING;
+}
 
 // Run every non-empty line of a script file. Returns the combined output.
 function runScript(t, text) {
@@ -1580,6 +1791,37 @@ function execLine(t, line) {
       return f.err || runScript(t, f.node.content);
     }
 
+    // ---- shared files (Supabase) ----
+    case 'browse': case 'shared':
+      os.app = 'web';
+      os.web = newWeb();
+      webLoad(t, args.join(' '));
+      return null;
+    case 'publish': {
+      if (!args[0]) return usage('publish');
+      const f = fileArg(args[0]);
+      if (f.err) return f.err;
+      const name = sharedName(args[1] || args[0].split('/').pop());
+      if (!name) return 'publish: bad name';
+      return termAsync(t, sharedPut(t, name, f.node.content, 'os')
+        .then((r) => (r.updated ? 'updated ' : 'shared ') + r.name));
+    }
+    case 'pull': {
+      const name = sharedName(args[0]);
+      if (!name) return usage('pull');
+      const dest = abs(args[1] || name);
+      if (lookup(root, splitPath('/', dest))) return 'pull: exists';
+      return termAsync(t, sharedGet(t, name).then((f) => {
+        const err = fsWriteFile(t, dest, f.content);
+        return err ? 'pull: ' + err : 'saved ' + dest;
+      }));
+    }
+    case 'unpublish': {
+      const name = sharedName(args[0]);
+      if (!name) return usage('unpublish');
+      return termAsync(t, sharedDelete(t, name).then((r) => 'removed ' + r.name));
+    }
+
     default:
       return 'err: ' + cmd;
   }
@@ -1588,6 +1830,7 @@ function execLine(t, line) {
 // ENTER in the terminal.
 function runCommand(t) {
   const tm = t.os.term;
+  if (tm.busy) return;
   const line = tm.buf.trim().toLowerCase();
   tm.buf = '';
   tm.out = null;
@@ -1617,6 +1860,7 @@ function termKey(t, key) {
   const os = t.os;
   const tm = os.term;
   if (key === 'select') { os.app = 'menu'; return; }
+  if (tm.busy) return;                                       // wait for the shared-files answer
   if (tm.out !== null) {
     if (key === 'up' || key === 'down') {                    // page through long output
       const pages = pagedRows(tm.out, 0).pages;
@@ -1755,6 +1999,113 @@ function filesKey(t, key) {
     else { fm.exitArm = Date.now(); fm.notice = 'fn1 again=exit'; }   // needs two presses to leave
   }
   else if (key === 'fn2') fm.newName = '';
+}
+
+// ---- browser (shared files from Supabase) ----
+
+const shortErr = (e) => cleanReply(String((e && e.message) || e || 'unknown error')).slice(0, 60);
+
+// Is this browser screen still the one a background request was started for?
+function webAlive(t, w, my) {
+  return t.mode === 'os' && t.os.power && t.os.app === 'web' && t.os.web === w && w.gen === my;
+}
+
+// Load the list of shared files (optionally searched) in the background.
+function webLoad(t, query) {
+  const w = t.os.web;
+  const my = ++w.gen;
+  w.view = 'list';
+  w.query = query || '';
+  w.items = [];
+  w.cursor = 0;
+  w.loading = true;
+  w.notice = 'loading...';
+  sharedList(t, w.query).then((items) => ({ items }), (e) => ({ error: shortErr(e) })).then((r) => {
+    if (!webAlive(t, w, my)) return;
+    w.loading = false;
+    if (r.error) w.notice = 'error: ' + r.error;
+    else {
+      w.items = r.items;
+      w.notice = r.items.length ? '' : (w.query ? 'no results' : 'nothing shared yet');
+    }
+    redrawOS(t);
+  });
+}
+
+// Open the highlighted shared file for reading.
+function webOpenItem(t) {
+  const w = t.os.web;
+  const e = w.items[Math.min(w.cursor, w.items.length - 1)];
+  if (!e) return;
+  const my = ++w.gen;
+  w.view = 'read';
+  w.name = e.name;
+  w.by = e.by;
+  w.text = '';
+  w.page = 0;
+  w.loading = true;
+  w.notice = 'loading...';
+  sharedGet(t, e.name).then((f) => ({ f }), (er) => ({ error: shortErr(er) })).then((r) => {
+    if (!webAlive(t, w, my)) return;
+    w.loading = false;
+    if (r.error) { w.notice = 'error: ' + r.error; w.view = 'list'; }
+    else { w.notice = ''; w.text = r.f.content; }
+    redrawOS(t);
+  });
+}
+
+// FN2 while reading: keep a copy in your own files.
+function webSaveCopy(t) {
+  const w = t.os.web;
+  if (lookup(fsRoot(t), [w.name])) { w.notice = 'you already have ' + w.name; return; }
+  const err = fsWriteFile(t, '/' + w.name, w.text);
+  w.notice = err ? 'save failed: ' + err : 'saved to /' + w.name;
+}
+
+function webKey(t, key) {
+  const os = t.os;
+  const w = os.web;
+  if (w.typing !== null) {                            // typing a search
+    if (key === 'select') w.typing = null;
+    else if (key === 'fn2') w.typing = w.typing.slice(0, -1);
+    return;
+  }
+  if (w.loading) {                                    // only leaving works while loading
+    if (key === 'select' || key === 'fn1') {
+      w.gen++;
+      w.loading = false;
+      w.notice = '';
+      if (w.view === 'read') w.view = 'list'; else os.app = 'menu';
+    }
+    return;
+  }
+  w.notice = '';
+  if (w.view === 'read') {
+    if (key === 'down') w.page++;
+    else if (key === 'up') w.page = Math.max(0, w.page - 1);
+    else if (key === 'fn1' || key === 'select') { w.view = 'list'; w.text = ''; }
+    else if (key === 'fn2') webSaveCopy(t);
+    return;
+  }
+  const n = w.items.length;
+  if (key === 'down') w.cursor = n ? (w.cursor + 1) % n : 0;
+  else if (key === 'up') w.cursor = n ? (w.cursor - 1 + n) % n : 0;
+  else if (key === 'select') webOpenItem(t);
+  else if (key === 'fn2') w.typing = '';
+  else if (key === 'fn1') {
+    if (w.query) webLoad(t, '');                      // leave the search first
+    else if (w.exitArm && Date.now() - w.exitArm < 2000) { w.exitArm = 0; os.app = 'menu'; }
+    else { w.exitArm = Date.now(); w.notice = 'fn1 again=exit'; }
+  }
+}
+
+// ENTER in the browser.
+function webEnter(t) {
+  const w = t.os.web;
+  if (w.typing !== null) { const q = w.typing.trim(); w.typing = null; webLoad(t, q); return; }
+  if (w.loading) return;
+  w.notice = '';
+  if (w.view === 'list') webOpenItem(t); else w.page++;
 }
 
 // ---- ai chat ----
@@ -1910,9 +2261,10 @@ function menuKey(t, key) {
   else if (key === 'up' || key === 'fn1') os.cursor = (os.cursor - 1 + APPS.length) % APPS.length;
   else if (key === 'select') {
     os.app = APPS[os.cursor].id;
-    if (os.app === 'term') { os.term.buf = ''; os.term.out = null; os.term.page = 0; os.term.histIdx = -1; }
+    if (os.app === 'term') { os.term.buf = ''; os.term.out = null; os.term.page = 0; os.term.histIdx = -1; os.term.busy = false; }
     if (os.app === 'edit') os.editor = newEditor();
     if (os.app === 'files') { os.files.newName = null; os.files.notice = ''; }
+    if (os.app === 'web') { os.web = newWeb(); webLoad(t, ''); }
     if (os.app === 'dice') os.dice.result = rollDie(os);
     if (os.app === 'games') os.games = newGames();
     if (os.app === 'ai') {
@@ -1929,6 +2281,7 @@ function appKey(t, key) {
     case 'term': termKey(t, key); break;
     case 'edit': editorKey(t, key); break;
     case 'files': filesKey(t, key); break;
+    case 'web': webKey(t, key); break;
     case 'games': gamesKey(t, key); break;
     case 'clok':
       if (key === 'select') os.app = 'menu';
@@ -2003,8 +2356,24 @@ function osPins(t, bits) {
 // Put one character into whichever app is open. Returns false if the app takes no text.
 function textInput(t, ch) {
   const os = t.os;
+  if (os.app === 'web') {
+    const w = os.web;
+    if (w.typing !== null) {
+      if (/^[a-z0-9._ -]$/.test(ch) && w.typing.length < 30) w.typing += ch;
+      return true;
+    }
+    if (w.view === 'list' && !w.loading) {            // jump to the next name starting with ch
+      w.notice = '';
+      for (let i = 1; i <= w.items.length; i++) {
+        const idx = (w.cursor + i) % w.items.length;
+        if (w.items[idx].name.startsWith(ch)) { w.cursor = idx; break; }
+      }
+    }
+    return true;
+  }
   if (os.app === 'term') {
     const tm = os.term;
+    if (tm.busy) return true;                         // a shared-files command is still working
     if (tm.out !== null) { tm.out = null; tm.buf = ''; tm.page = 0; }
     tm.histIdx = -1;
     if (tm.buf.length < TERM_MAX) tm.buf += ch;
@@ -2062,7 +2431,7 @@ function keyboardChar(t, ch) {
     return false;
   }
   if (!textInput(t, ch)) {
-    noteAction(t, 'keyboard ' + label + ' ignored (' + (t.chatBusy ? 'ai is thinking' : 'open terminal, text edit, files or ai chat') + ')');
+    noteAction(t, 'keyboard ' + label + ' ignored (' + (t.chatBusy ? 'ai is thinking' : 'open terminal, text edit, files, browser or ai chat') + ')');
     return false;
   }
   t.os.lastKey = label;
@@ -2078,9 +2447,10 @@ function keyboardBackspace(t) {
     return false;
   }
   const os = t.os;
-  const ok = ['term', 'edit', 'ai', 'files'].includes(os.app)
+  const ok = ['term', 'edit', 'ai', 'files', 'web'].includes(os.app)
     && !(os.app === 'ai' && t.chatBusy)
-    && !(os.app === 'files' && os.files.newName === null);
+    && !(os.app === 'files' && os.files.newName === null)
+    && !(os.app === 'web' && os.web.typing === null);
   if (!ok) { noteAction(t, 'keyboard BACKSPACE ignored (' + os.app + ')'); return false; }
   appKey(t, 'fn2');                                   // FN2 is backspace in every text app
   os.lastKey = 'backspace';
@@ -2146,6 +2516,13 @@ function keyboardEnter(t) {
     else { os.files.notice = ''; fmOpen(t); }
     redrawOS(t);
     noteAction(t, 'keyboard ENTER (files)');
+    return true;
+  }
+
+  if (os.app === 'web') {
+    webEnter(t);
+    redrawOS(t);
+    noteAction(t, 'keyboard ENTER (browser)');
     return true;
   }
 
@@ -2553,6 +2930,7 @@ app.get('/api/status', (req, res) => {
     mode: t.mode,
     os: { power: t.os.power, app: t.os.app, screen: t.os.screen, lastKey: t.os.lastKey, aiShown: t.os.ai.shown },
     fs: { nodes: fsInfo.nodes, chars: fsInfo.chars, file: DATA_FILE },
+    shared: { configured: sharedConfigured(), maxChars: SHARED_MAX_FILE_CHARS, maxFiles: SHARED_MAX_PER_AUTHOR },
     model: GROQ_MODEL,
     prompt: t.customPrompt !== null ? 'custom' : 'default',
     memory: t.history.length / 2,
@@ -2578,6 +2956,43 @@ app.get('/api/status', (req, res) => {
       outLastOk: t.outLastOk,
     },
   });
+});
+
+// ======================= SHARED FILES API =======================
+// Works in any mode (AI or OS), whether the OS is on or off, whatever is on the screen:
+// these routes never touch the panel's queue or the OS state.
+
+function sharedFail(res, e) {
+  const status = e instanceof SharedError ? e.status : 500;
+  if (!(e instanceof SharedError)) console.error('Shared files:', e);
+  res.status(status).json({ error: e.message || 'unknown error' });
+}
+
+app.get('/api/shared', async (req, res) => {
+  try {
+    res.json({ ok: true, files: await sharedList(req.transmitter, req.query.q) });
+  } catch (e) { sharedFail(res, e); }
+});
+
+app.get('/api/shared/:name', async (req, res) => {
+  try {
+    res.json({ ok: true, file: await sharedGet(req.transmitter, req.params.name) });
+  } catch (e) { sharedFail(res, e); }
+});
+
+app.post('/api/shared', async (req, res) => {
+  try {
+    const b = req.body || {};
+    const r = await sharedPut(req.transmitter, b.name, b.content, b.by);
+    res.json({ ok: true, ...r, message: (r.updated ? 'Updated ' : 'Shared ') + r.name + ' - everyone can see it now.' });
+  } catch (e) { sharedFail(res, e); }
+});
+
+app.delete('/api/shared/:name', async (req, res) => {
+  try {
+    const r = await sharedDelete(req.transmitter, req.params.name);
+    res.json({ ok: true, name: r.name, message: 'Removed ' + r.name + '.' });
+  } catch (e) { sharedFail(res, e); }
 });
 
 // ======================= THE CONTROL PAGE =======================
@@ -2694,10 +3109,27 @@ const PAGE = `<!doctype html>
   <b>Terminal:</b> type, ENTER runs. UP/DOWN browse command history, or flip pages when an answer is longer than the screen. FN1 clears the line, FN2/BACKSPACE deletes, SELECT exits. Type <code>help</code> for the list and <code>help ls</code> for a command's usage. Files: ls cd pwd cat mkdir touch rm cp mv write append edit wc head tail find grep tree df run. Others: echo time date ver about sys uptime whoami history rand roll flip add sub mul div mod pow upper reverse len clear exit off. Numbers are spelled as words (example: add five three).<br>
   <b>Text edit:</b> type, ENTER = new line, FN1 saves, FN2/BACKSPACE deletes, UP/DOWN read the file page by page, SELECT saves and exits. A new document asks for a file name when you save (use / for folders).<br>
   <b>Files:</b> UP/DOWN choose, SELECT or ENTER opens a folder or a file in the editor, <code>..</code> goes up, FN1 goes back (and exits at the top), FN2 makes a new file (type the name, ENTER). Pressing a letter jumps to the next name starting with it.<br>
+  <b>Browser:</b> shows everything people shared. UP/DOWN choose, SELECT or ENTER opens, FN2 searches (type, ENTER; FN1 clears the search), letters jump to a name. While reading: UP/DOWN page, FN2 saves a copy in your files, FN1 goes back. FN1 twice at the top exits.<br>
   <b>Games:</b> hangman (type letters), rock paper (r/p/s), high low (h/l), tic tac toe (keys q w e / a s d / z x c). Letters jump to a game, ENTER starts or restarts, SELECT goes back. FN1/FN2 never disturb a running game.<br>
   <b>Typing safety:</b> FN1 no longer clears or exits while you type. Names accept every letter, space becomes -, and / makes folders. In Files, FN1 needs two presses at the top level to exit.<br>
   <b>Clock:</b> FN1 toggles time/date, FN2 toggles 12/24-hour format. <b>Dice:</b> FN1 rolls, FN2 cycles dice type; UP/DOWN also change dice type.<br>
   <b>Saved files:</b> stored on the computer running this script (see the path below), one filesystem per password.</small>
+</section>
+
+<section id="sharedsec" class="locked">
+  <h2>6. Shared files (Supabase) - everyone sees these</h2>
+  <div class="st" id="sharedst">not connected</div>
+  <input id="shname" type="text" placeholder="file name (a-z 0-9 . _ - , max 24)" autocomplete="off" autocapitalize="off" spellcheck="false">
+  <input id="shby" type="text" placeholder="your name (optional)" autocomplete="off">
+  <textarea id="shtext" placeholder="File contents..." spellcheck="false"></textarea>
+  <input id="shfile" type="file" accept="text/*,.txt,.md,.json,.csv,.js,.log" onchange="shareFromFile(this)">
+  <button onclick="shareUpload()">Upload for everyone</button>
+  <small>Works in AI mode and OS mode, whatever the panel is showing. Uploading a name you already own replaces it; names owned by someone else are refused. Max 20000 characters per file, 50 files per password. On the panel: OS browser app, or terminal commands <code>browse</code>, <code>publish</code>, <code>pull</code>, <code>unpublish</code>.</small>
+  <div>
+    <input id="shq" type="text" placeholder="search shared files" autocomplete="off">
+    <button onclick="shareLoad()">Search</button>
+  </div>
+  <div id="shlist"></div>
 </section>
 
 <details>
@@ -2795,6 +3227,7 @@ const PAGE = `<!doctype html>
     document.getElementById('chatsec').className = passSet ? '' : 'locked';
     document.getElementById('promptsec').className = passSet ? '' : 'locked';
     document.getElementById('ossec').className = passSet ? '' : 'locked';
+    document.getElementById('sharedsec').className = passSet ? '' : 'locked';
     document.getElementById('passsec').className = passSet ? '' : 'locked';
   }
 
@@ -2830,6 +3263,7 @@ const PAGE = `<!doctype html>
     applyGates();
     refresh();
     loadPrompt();
+    shareLoad();
   }
 
   function disconnect() {
@@ -2845,6 +3279,8 @@ const PAGE = `<!doctype html>
     document.getElementById('osscreen').textContent = '(AI mode)';
     document.getElementById('osst').textContent = '';
     document.getElementById('osfs').textContent = '';
+    document.getElementById('shlist').textContent = '';
+    document.getElementById('sharedst').textContent = 'not connected';
     clearStatusLines();
     var box = document.getElementById('passst');
     box.textContent = 'not connected';
@@ -3090,6 +3526,100 @@ const PAGE = `<!doctype html>
     refresh();
   }
 
+  // ---- shared files (all text is placed with textContent, never innerHTML) ----
+  function shMsg(text, bad) {
+    var el = document.getElementById('sharedst');
+    el.textContent = text;
+    el.className = 'st ' + (bad ? 'bad' : 'ok');
+  }
+
+  async function shareLoad() {
+    if (!passSet) return;
+    var q = document.getElementById('shq').value.trim();
+    try {
+      var r = await fetch('/api/shared?q=' + encodeURIComponent(q), { headers: passHeaders() });
+      var j = await r.json();
+      if (!r.ok) { shMsg(j.error || 'could not load shared files', true); renderShared([]); return; }
+      renderShared(j.files);
+      shMsg(j.files.length + ' shared file(s)' + (q ? ' matching "' + q + '"' : ''), false);
+    } catch (e) { shMsg('could not load: ' + e.message, true); }
+  }
+
+  function renderShared(files) {
+    var box = document.getElementById('shlist');
+    box.textContent = '';
+    files.forEach(function (f) {
+      var row = document.createElement('div');
+      row.className = 'st';
+      var label = document.createElement('b');
+      label.textContent = f.name;
+      row.appendChild(label);
+      row.appendChild(document.createTextNode(' by ' + f.by + ' | ' + f.size + ' chars | ' + new Date(f.updated_at).toLocaleString() + ' '));
+      var view = document.createElement('button');
+      view.className = 'gray';
+      view.textContent = 'Open';
+      view.onclick = function () { shareOpen(f.name); };
+      row.appendChild(view);
+      if (f.mine) {
+        var del = document.createElement('button');
+        del.className = 'gray';
+        del.textContent = 'Delete';
+        del.onclick = function () { shareDelete(f.name); };
+        row.appendChild(del);
+      }
+      box.appendChild(row);
+    });
+  }
+
+  async function shareOpen(name) {
+    try {
+      var r = await fetch('/api/shared/' + encodeURIComponent(name), { headers: passHeaders() });
+      var j = await r.json();
+      if (!r.ok) { shMsg(j.error || 'could not open', true); return; }
+      document.getElementById('shname').value = j.file.name;
+      document.getElementById('shtext').value = j.file.content;
+      shMsg('opened ' + j.file.name + (j.file.mine ? ' (yours: edit it and upload to replace it)' : ' (read only: someone else owns it)'), false);
+    } catch (e) { shMsg('could not open: ' + e.message, true); }
+  }
+
+  async function shareDelete(name) {
+    if (!confirm('Remove ' + name + ' for everyone?')) return;
+    try {
+      var r = await fetch('/api/shared/' + encodeURIComponent(name), { method: 'DELETE', headers: passHeaders() });
+      var j = await r.json();
+      shMsg(j.message || j.error || 'done', !r.ok);
+      shareLoad();
+    } catch (e) { shMsg('could not delete: ' + e.message, true); }
+  }
+
+  async function shareUpload() {
+    var body = {
+      name: document.getElementById('shname').value,
+      content: document.getElementById('shtext').value,
+      by: document.getElementById('shby').value
+    };
+    try {
+      var r = await fetch('/api/shared', { method: 'POST', headers: passHeaders(), body: JSON.stringify(body) });
+      var j = await r.json();
+      shMsg(j.message || j.error || 'done', !r.ok);
+      if (r.ok) shareLoad();
+    } catch (e) { shMsg('upload failed: ' + e.message, true); }
+  }
+
+  function shareFromFile(input) {
+    var f = input.files && input.files[0];
+    if (!f) return;
+    if (f.size > 100000) { shMsg('that file is too big (max 20000 characters)', true); input.value = ''; return; }
+    var reader = new FileReader();
+    reader.onload = function () {
+      document.getElementById('shtext').value = String(reader.result);
+      var nm = document.getElementById('shname');
+      if (!nm.value) nm.value = f.name.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^[^a-z0-9_]+/, '').slice(0, 24);
+      input.value = '';
+    };
+    reader.readAsText(f);
+  }
+
   function sendText() { post('/api/text', { text: document.getElementById('text').value }); }
   function sendCode() { post('/api/code', { code: num('code') }); }
   function sweep() { post('/api/sweep', { from: num('from'), to: num('to') }); }
@@ -3158,6 +3688,7 @@ const PAGE = `<!doctype html>
     renderDict();
     loadPrompt();
     refresh();
+    shareLoad();
   }
   setInterval(refresh, 500);
 </script>`;
@@ -3189,6 +3720,7 @@ app.listen(PORT, () => {
   console.log('  The page itself is open. Type the same password into it to control that panel.');
   console.log('  Simulated OS: switch a panel to OS mode in section 5 of the page.');
   console.log('  Saved files live in: ' + DATA_FILE);
+  console.log(sharedConfigured() ? 'Shared files: Supabase connected (' + SUPABASE_URL + ', table ' + SUPABASE_TABLE + ').' : 'Shared files: OFF - set SUPABASE_URL and SUPABASE_KEY to turn on the shared store (see the SHARED FILES section).');
   console.log(groqKey ? 'Groq key loaded from GROQ_API_KEY (shared by all transmitters).' : 'No Groq key yet - set one on the page (AI mode + ai chat only; the rest of the OS does not need it).');
   console.log(INITIAL_PROMPT !== null ? 'New transmitters start with the PANEL_PROMPT prompt.' : 'New transmitters start with the default prompt (change it per panel on the page).');
 });

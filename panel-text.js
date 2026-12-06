@@ -49,16 +49,36 @@ const nodePath = require('path');
 const crypto = require('crypto');
 
 const app = express();
+app.set('trust proxy', true); // so req.ip reflects X-Forwarded-For behind a tunnel/proxy
 
 // ======================= ACCESS CONTROL =======================
 
 const PASS_HEADER = 'pass';
 const MAX_PASSWORD_CHARS = 200;
 
+function clientIp(req) {
+  return String(req.headers['x-forwarded-for'] || req.ip || '?').split(',')[0].trim();
+}
+
 // Never let Express, a tunnel or the game cache /out.
 app.disable('etag');
 app.use((req, res, next) => {
   if (req.path === '/out') res.set('Cache-Control', 'no-store');
+  next();
+});
+
+// Block banned IPs before anything else runs (routes, body parsing, /out, /api, /admin...).
+// ipBans / isBanned are defined later (ADMIN section) but this only runs once requests
+// arrive, by which time the whole module has finished loading.
+app.use((req, res, next) => {
+  const ip = clientIp(req);
+  const ban = isBanned(ip);
+  if (ban) {
+    return res.status(403).json({
+      error: 'This IP address is banned' + (ban.expiresAt ? ' until ' + new Date(ban.expiresAt).toISOString() : ' (permanent)') + (ban.reason ? ': ' + ban.reason : '.'),
+      banned: true,
+    });
+  }
   next();
 });
 
@@ -241,6 +261,8 @@ function makeTransmitter(password) {
     lastKeyboardRequest: null,
     lastRaw: '',                     // what the game sent, for diagnostics
     lastAction: '',
+    lastIp: '',                      // most recent IP seen for this panel (admin view)
+    keyLog: [],                      // every keypress sent to this panel (admin view)
 
     // ---- mode: 'ai' (Groq text sender) or 'os' (simulated OS) ----
     mode: DEFAULT_MODE,
@@ -374,7 +396,8 @@ function notePoll(t, req) {
   t.pollTotal++;
   t.pollLog.push(now);
   while (t.pollLog.length && now - t.pollLog[0] > 10000) t.pollLog.shift();
-  const ip = String(req.headers['x-forwarded-for'] || req.ip || '?').split(',')[0].trim();
+  const ip = clientIp(req);
+  t.lastIp = ip;
   const who = ip + ' / ' + String(req.headers['user-agent'] || 'no-agent').slice(0, 40);
   t.pollClients.set(who, (t.pollClients.get(who) || 0) + 1);
   if (t.pollClients.size > 20) t.pollClients.delete(t.pollClients.keys().next().value);
@@ -792,6 +815,13 @@ function loadStore() {
     const all = (data && data.filesystems) || {};
     for (const key of Object.keys(all)) if (isDirNode(all[key])) filesystems.set(key, all[key]);
     console.log('Filesystem: loaded ' + filesystems.size + ' saved panel(s) from ' + DATA_FILE);
+    const profiles = (data && data.adminProfiles) || {};
+    for (const key of Object.keys(profiles)) adminProfiles.set(key, profiles[key]);
+    const bans = (data && data.ipBans) || {};
+    for (const key of Object.keys(bans)) ipBans.set(key, bans[key]);
+    if (adminProfiles.size || ipBans.size) {
+      console.log('Admin: loaded ' + adminProfiles.size + ' admin profile(s) and ' + ipBans.size + ' ban record(s).');
+    }
   } catch (e) {
     if (e.code === 'ENOENT') {
       console.log('Filesystem: ' + DATA_FILE + ' will be created on the first change.');
@@ -806,7 +836,12 @@ function saveNow() {
   if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
   try {
     const tmp = DATA_FILE + '.tmp';
-    nodeFs.writeFileSync(tmp, JSON.stringify({ version: 1, filesystems: Object.fromEntries(filesystems) }));
+    nodeFs.writeFileSync(tmp, JSON.stringify({
+      version: 1,
+      filesystems: Object.fromEntries(filesystems),
+      adminProfiles: Object.fromEntries(adminProfiles),
+      ipBans: Object.fromEntries(ipBans),
+    }));
     nodeFs.renameSync(tmp, DATA_FILE);
   } catch (e) {
     console.error('Filesystem: could not save ' + DATA_FILE + ': ' + e.message);
@@ -1126,6 +1161,232 @@ async function sharedDelete(t, rawName) {
   if (rows[0].author_id !== sharedAuthorId(t)) throw new SharedError('Only the person who uploaded "' + name + '" can delete it.', 403);
   await sbRequest('DELETE', '?id=eq.' + rows[0].id, undefined, 'return=minimal');
   return { name };
+}
+
+// ======================= ADMIN: IP BANS, PROFILES, LOGS =======================
+//
+// Admin is separate from the per-password "panel" system above: it is one shared
+// control layer for the whole server.
+//
+//   1) Becoming an admin requires the ADMIN_CODE (set it with the ADMIN_CODE env var,
+//      e.g. ADMIN_CODE=some-secret node panel-text.js; if you don't set one, a random
+//      code is generated and printed once below - watch the console at startup).
+//   2) The code only gates REGISTRATION. Once registered, a profile is permanent
+//      (saved to DATA_FILE, hashed password, never the code again) and logs in with
+//      just a username + password from then on.
+//   3) Logged-in admins can read every panel's message log (AI chat history) and key
+//      log (every keypress sent to any simulated OS), and can IP-ban or unban anyone,
+//      with a ban length they choose (minutes), or leave it blank for a permanent ban.
+//
+// None of this uses the game's "pass" header system: admin API routes live under
+// /admin/*, not /api/*, specifically so the IP-ban/profile/login routes never require
+// a panel password.
+
+let ADMIN_CODE = String(process.env.ADMIN_CODE || '').trim();
+if (!ADMIN_CODE) {
+  ADMIN_CODE = crypto.randomBytes(5).toString('hex');
+  console.log('Admin: no ADMIN_CODE set, so a one-time code was generated: ' + ADMIN_CODE);
+  console.log('Admin: give this code to whoever should be able to register the first admin profile. Set ADMIN_CODE yourself to pick yours instead.');
+}
+
+const adminProfiles = new Map();   // username (lowercase) -> { username, salt, hash, createdAt }
+const ipBans = new Map();          // ip -> { reason, by, bannedAt, expiresAt (ms or null = forever) }
+const adminTokens = new Map();     // token -> { username, expiresAt }
+const verifyTokens = new Map();    // short-lived token proving the code was entered correctly
+
+const ADMIN_TOKEN_TTL_MS = 12 * 60 * 60 * 1000;   // admin login session: 12 h
+const VERIFY_TOKEN_TTL_MS = 10 * 60 * 1000;       // code -> registration window: 10 min
+const MAX_KEY_LOG = 500;
+
+function hashAdminPassword(password, salt) {
+  return crypto.createHash('sha256').update(salt + ':' + password).digest('hex');
+}
+
+function newToken() {
+  return crypto.randomBytes(24).toString('hex');
+}
+
+function pruneAdminTokens() {
+  const now = Date.now();
+  for (const [tok, v] of adminTokens) if (v.expiresAt <= now) adminTokens.delete(tok);
+  for (const [tok, v] of verifyTokens) if (v.expiresAt <= now) verifyTokens.delete(tok);
+}
+
+// Ban check used by the global middleware near the top of the file. Also prunes
+// expired bans lazily (no separate timer needed).
+function isBanned(ip) {
+  const b = ipBans.get(ip);
+  if (!b) return null;
+  if (b.expiresAt && b.expiresAt <= Date.now()) {
+    ipBans.delete(ip);
+    scheduleSave();
+    return null;
+  }
+  return b;
+}
+
+function requireAdmin(req, res) {
+  pruneAdminTokens();
+  const token = String(req.headers['x-admin-token'] || '').trim();
+  const session = token && adminTokens.get(token);
+  if (!session || session.expiresAt <= Date.now()) {
+    res.status(401).json({ error: 'Not logged in as admin (or the session expired). Log in again.' });
+    return null;
+  }
+  session.expiresAt = Date.now() + ADMIN_TOKEN_TTL_MS; // sliding expiry while active
+  return session;
+}
+
+// ---- Step 1: prove you know the admin code (does not create or log in to anything) ----
+app.post('/admin/verify', (req, res) => {
+  const code = String((req.body && req.body.code) || '').trim();
+  if (!code || code !== ADMIN_CODE) {
+    return res.status(403).json({ error: 'Wrong admin code.' });
+  }
+  pruneAdminTokens();
+  const verifyToken = newToken();
+  verifyTokens.set(verifyToken, { expiresAt: Date.now() + VERIFY_TOKEN_TTL_MS });
+  res.json({ ok: true, verifyToken, expiresInMs: VERIFY_TOKEN_TTL_MS });
+});
+
+// ---- Step 2: spend that one-time verification to create a PERMANENT admin profile ----
+app.post('/admin/register', (req, res) => {
+  const b = req.body || {};
+  const verifyToken = String(b.verifyToken || '').trim();
+  pruneAdminTokens();
+  const v = verifyToken && verifyTokens.get(verifyToken);
+  if (!v || v.expiresAt <= Date.now()) {
+    return res.status(403).json({ error: 'Enter the admin code again (it was not verified, or that verification expired).' });
+  }
+  const username = String(b.username || '').trim().toLowerCase();
+  const password = String(b.password || '');
+  if (!/^[a-z0-9_-]{3,24}$/.test(username)) {
+    return res.status(400).json({ error: 'Username must be 3-24 characters: a-z 0-9 _ -' });
+  }
+  if (password.length < 8) {
+    return res.status(400).json({ error: 'Password must be at least 8 characters.' });
+  }
+  if (adminProfiles.has(username)) {
+    return res.status(409).json({ error: 'That admin username already exists. Log in instead.' });
+  }
+  verifyTokens.delete(verifyToken); // one-time use
+  const salt = crypto.randomBytes(16).toString('hex');
+  adminProfiles.set(username, { username, salt, hash: hashAdminPassword(password, salt), createdAt: Date.now() });
+  scheduleSave();
+  const token = newToken();
+  adminTokens.set(token, { username, expiresAt: Date.now() + ADMIN_TOKEN_TTL_MS });
+  console.log('Admin: new permanent admin profile registered: ' + username);
+  res.json({ ok: true, token, username, message: 'Admin profile created. Save your password - the code is not needed again.' });
+});
+
+// ---- Returning admins: username + password, no code needed ----
+app.post('/admin/login', (req, res) => {
+  const b = req.body || {};
+  const username = String(b.username || '').trim().toLowerCase();
+  const password = String(b.password || '');
+  const profile = adminProfiles.get(username);
+  if (!profile || hashAdminPassword(password, profile.salt) !== profile.hash) {
+    return res.status(403).json({ error: 'Wrong username or password.' });
+  }
+  pruneAdminTokens();
+  const token = newToken();
+  adminTokens.set(token, { username, expiresAt: Date.now() + ADMIN_TOKEN_TTL_MS });
+  res.json({ ok: true, token, username });
+});
+
+app.post('/admin/logout', (req, res) => {
+  const token = String(req.headers['x-admin-token'] || '').trim();
+  adminTokens.delete(token);
+  res.json({ ok: true });
+});
+
+app.get('/admin/me', (req, res) => {
+  const session = requireAdmin(req, res);
+  if (!session) return;
+  res.json({ ok: true, username: session.username });
+});
+
+// ---- Bans ----
+app.get('/admin/bans', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  pruneAdminTokens();
+  const now = Date.now();
+  const list = [];
+  for (const [ip, b] of ipBans) {
+    if (b.expiresAt && b.expiresAt <= now) { ipBans.delete(ip); continue; }
+    list.push({ ip, reason: b.reason, by: b.by, bannedAt: b.bannedAt, expiresAt: b.expiresAt });
+  }
+  res.json({ ok: true, bans: list.sort((a, c) => c.bannedAt - a.bannedAt) });
+});
+
+app.post('/admin/ban', (req, res) => {
+  const session = requireAdmin(req, res);
+  if (!session) return;
+  const b = req.body || {};
+  const ip = String(b.ip || '').trim();
+  if (!ip) return res.status(400).json({ error: 'Give an ip.' });
+  if (ip === clientIp(req)) {
+    return res.status(400).json({ error: 'That is your own current IP - refusing, so you cannot lock yourself out by mistake.' });
+  }
+  const minutes = b.minutes === undefined || b.minutes === null || b.minutes === '' ? null : Number(b.minutes);
+  if (minutes !== null && (!Number.isFinite(minutes) || minutes <= 0)) {
+    return res.status(400).json({ error: 'minutes must be a positive number, or left blank for a permanent ban.' });
+  }
+  const expiresAt = minutes === null ? null : Date.now() + minutes * 60000;
+  ipBans.set(ip, { reason: String(b.reason || '').slice(0, 200), by: session.username, bannedAt: Date.now(), expiresAt });
+  scheduleSave();
+  res.json({ ok: true, ip, expiresAt, message: 'Banned ' + ip + (expiresAt ? ' until ' + new Date(expiresAt).toLocaleString() : ' permanently') + '.' });
+});
+
+app.post('/admin/unban', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const ip = String((req.body && req.body.ip) || '').trim();
+  const existed = ipBans.delete(ip);
+  if (existed) scheduleSave();
+  res.json({ ok: true, removed: existed });
+});
+
+// ---- Panels (one row per distinct password the server has seen this run) ----
+app.get('/admin/transmitters', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const list = [];
+  for (const [password, t] of transmitters) {
+    list.push({
+      password,
+      mode: t.mode,
+      createdAt: t.createdAt,
+      lastUsedAt: t.lastUsedAt,
+      messages: t.history.length,
+      keyPresses: (t.keyLog || []).length,
+      lastIp: t.lastIp || null,
+    });
+  }
+  res.json({ ok: true, transmitters: list.sort((a, c) => c.lastUsedAt - a.lastUsedAt) });
+});
+
+// ---- Message logs (AI-mode chat history) for one panel/password ----
+app.get('/admin/logs/:password', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const t = transmitters.get(req.params.password);
+  if (!t) return res.status(404).json({ error: 'No panel is using that password right now.' });
+  res.json({ ok: true, password: req.params.password, history: t.history });
+});
+
+// ---- Key logs (every keypress sent to a panel's simulated OS) for one panel/password ----
+app.get('/admin/keylogs/:password', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const t = transmitters.get(req.params.password);
+  if (!t) return res.status(404).json({ error: 'No panel is using that password right now.' });
+  res.json({ ok: true, password: req.params.password, keyLog: t.keyLog || [] });
+});
+
+// Record one keypress for the admin key log. Called from the keyboard endpoints below.
+function logKey(t, key, req) {
+  if (!Array.isArray(t.keyLog)) t.keyLog = [];
+  const ip = clientIp(req);
+  t.lastIp = ip;
+  t.keyLog.push({ at: Date.now(), key, ip });
+  if (t.keyLog.length > MAX_KEY_LOG) t.keyLog.splice(0, t.keyLog.length - MAX_KEY_LOG);
 }
 
 // ======================= AI CHAT (OS app) =======================
@@ -2552,8 +2813,9 @@ function normalizeKeyboardKey(key) {
   return value;
 }
 
-function dispatchKeyboardKey(t, key) {
+function dispatchKeyboardKey(t, key, req) {
   key = normalizeKeyboardKey(key);
+  if (req) logKey(t, key, req);
   if (key === 'enter') return keyboardEnter(t);
   if (key === 'backspace') return keyboardBackspace(t);
   return keyboardChar(t, Object.prototype.hasOwnProperty.call(KEY_CHARS, key) ? KEY_CHARS[key] : key);
@@ -2659,7 +2921,7 @@ function handleKeyboardEndpoint(req, res, routeName) {
     t.keyBankPrev.set(bank.id, bits);
 
     for (const k of fire) {                            // every key is typed, in pin order
-      dispatchKeyboardKey(t, k);
+      dispatchKeyboardKey(t, k, req);
       t.keyBankLastFire.set(bank.id + ':' + k, now);
     }
     return res.status(200).json({ value: '00000000' });
@@ -2677,13 +2939,13 @@ function handleKeyboardEndpoint(req, res, routeName) {
     const prev = t.directKeyPrev.get(name) || false;
     t.directKeyPrev.set(name, pressed);
     if (pressed && !prev) {
-      dispatchKeyboardKey(t, name);
+      dispatchKeyboardKey(t, name, req);
       t.directKeyLastFire.set(name, Date.now());
     } else if (pressed && prev && (name === 'enter' || KEY_REPEAT_MS > 0)) {
       const lastFire = t.directKeyLastFire.get(name) || 0;
       const gap = KEY_REPEAT_MS > 0 ? KEY_REPEAT_MS : ENTER_REPEAT_MS;
       if (Date.now() - lastFire >= gap) {
-        dispatchKeyboardKey(t, name);
+        dispatchKeyboardKey(t, name, req);
         t.directKeyLastFire.set(name, Date.now());
       }
     }
@@ -3132,6 +3394,53 @@ const PAGE = `<!doctype html>
   <div id="shlist"></div>
 </section>
 
+<section id="adminsec">
+  <h2>7. Admin</h2>
+  <div id="adminLoggedOut">
+    <p><small>First time on this server: enter the admin code (printed in the server console, or set via <code>ADMIN_CODE</code>) to create your permanent admin profile. Already have one? Just log in below - no code needed.</small></p>
+    <div>
+      <input id="admCode" type="text" placeholder="admin code (first time only)" autocomplete="off">
+      <button onclick="adminVerify()">Verify code</button>
+    </div>
+    <div id="admRegisterBox" style="display:none">
+      <input id="admNewUser" type="text" placeholder="choose a username" autocomplete="off">
+      <input id="admNewPass" type="password" placeholder="choose a password (8+ chars)" autocomplete="off">
+      <button onclick="adminRegister()">Create admin profile</button>
+    </div>
+    <div>
+      <input id="admUser" type="text" placeholder="username" autocomplete="off">
+      <input id="admPass" type="password" placeholder="password" autocomplete="off">
+      <button onclick="adminLogin()">Log in</button>
+    </div>
+    <div class="st" id="admAuthSt"></div>
+  </div>
+
+  <div id="adminLoggedIn" style="display:none">
+    <div class="st" id="admWho"></div>
+    <button class="gray" onclick="adminLogout()">Log out of admin</button>
+
+    <h2 style="margin-top:1rem">Panels</h2>
+    <button class="gray" onclick="adminLoadTransmitters()">Refresh panel list</button>
+    <div id="admTransmitters" class="st"></div>
+
+    <h2 style="margin-top:1rem">Message log (AI chat)</h2>
+    <div id="admLogs" class="st"></div>
+
+    <h2 style="margin-top:1rem">Key log</h2>
+    <div id="admKeyLogs" class="st"></div>
+
+    <h2 style="margin-top:1rem">IP bans</h2>
+    <div>
+      <input id="banIp" type="text" placeholder="IP address" autocomplete="off">
+      <input id="banMinutes" type="number" min="1" placeholder="minutes (blank = forever)">
+      <input id="banReason" type="text" placeholder="reason (optional)" autocomplete="off">
+      <button onclick="adminBan()">Ban</button>
+    </div>
+    <button class="gray" onclick="adminLoadBans()">Refresh ban list</button>
+    <div id="admBans" class="st"></div>
+  </div>
+</section>
+
 <details>
   <summary>Manual tools</summary>
   <section>
@@ -3207,6 +3516,208 @@ const PAGE = `<!doctype html>
     return h;
   }
 
+  // ---- Admin ----
+  var adminToken = '';
+  var adminUsername = '';
+  var admSelectedPassword = '';
+
+  function storedAdminToken() { try { return sessionStorage.getItem('adminToken') || ''; } catch (e) { return ''; } }
+  function setStoredAdminToken(tok) {
+    try { if (tok) sessionStorage.setItem('adminToken', tok); else sessionStorage.removeItem('adminToken'); } catch (e) {}
+  }
+
+  function adminHeaders() {
+    var h = { 'Content-Type': 'application/json' };
+    if (adminToken) h['x-admin-token'] = adminToken;
+    return h;
+  }
+
+  function admSetSt(msg, bad) {
+    var el = document.getElementById('admAuthSt');
+    el.textContent = msg;
+    el.className = 'st ' + (bad ? 'bad' : 'ok');
+  }
+
+  function adminShowLoggedIn(username) {
+    adminUsername = username;
+    document.getElementById('adminLoggedOut').style.display = 'none';
+    document.getElementById('adminLoggedIn').style.display = '';
+    document.getElementById('admWho').textContent = 'logged in as ' + username;
+    adminLoadTransmitters();
+    adminLoadBans();
+  }
+
+  function adminShowLoggedOut() {
+    adminUsername = '';
+    adminToken = '';
+    setStoredAdminToken('');
+    document.getElementById('adminLoggedOut').style.display = '';
+    document.getElementById('adminLoggedIn').style.display = 'none';
+    document.getElementById('admRegisterBox').style.display = 'none';
+  }
+
+  async function adminMe() {
+    if (!adminToken) return;
+    try {
+      var r = await fetch('/admin/me', { headers: adminHeaders() });
+      var j = await r.json();
+      if (r.ok && j.ok) adminShowLoggedIn(j.username);
+      else adminShowLoggedOut();
+    } catch (e) { adminShowLoggedOut(); }
+  }
+
+  async function adminVerify() {
+    var code = document.getElementById('admCode').value.trim();
+    if (!code) return;
+    try {
+      var r = await fetch('/admin/verify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: code }) });
+      var j = await r.json();
+      if (!r.ok) { admSetSt(j.error || 'wrong code', true); return; }
+      window._admVerifyToken = j.verifyToken;
+      document.getElementById('admRegisterBox').style.display = '';
+      admSetSt('Code verified - choose a username and password to finish creating your permanent admin profile.', false);
+    } catch (e) { admSetSt('verify failed: ' + e.message, true); }
+  }
+
+  async function adminRegister() {
+    var username = document.getElementById('admNewUser').value.trim();
+    var password = document.getElementById('admNewPass').value;
+    try {
+      var r = await fetch('/admin/register', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ verifyToken: window._admVerifyToken, username: username, password: password })
+      });
+      var j = await r.json();
+      if (!r.ok) { admSetSt(j.error || 'could not register', true); return; }
+      adminToken = j.token;
+      setStoredAdminToken(j.token);
+      adminShowLoggedIn(j.username);
+    } catch (e) { admSetSt('register failed: ' + e.message, true); }
+  }
+
+  async function adminLogin() {
+    var username = document.getElementById('admUser').value.trim();
+    var password = document.getElementById('admPass').value;
+    try {
+      var r = await fetch('/admin/login', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: username, password: password })
+      });
+      var j = await r.json();
+      if (!r.ok) { admSetSt(j.error || 'login failed', true); return; }
+      adminToken = j.token;
+      setStoredAdminToken(j.token);
+      adminShowLoggedIn(j.username);
+    } catch (e) { admSetSt('login failed: ' + e.message, true); }
+  }
+
+  async function adminLogout() {
+    try { await fetch('/admin/logout', { method: 'POST', headers: adminHeaders() }); } catch (e) {}
+    adminShowLoggedOut();
+  }
+
+  async function adminLoadTransmitters() {
+    try {
+      var r = await fetch('/admin/transmitters', { headers: adminHeaders() });
+      var j = await r.json();
+      if (!r.ok) { if (r.status === 401) adminShowLoggedOut(); return; }
+      var box = document.getElementById('admTransmitters');
+      box.textContent = '';
+      j.transmitters.forEach(function (t) {
+        var row = document.createElement('div');
+        row.textContent = t.password + '  |  mode=' + t.mode + '  |  msgs=' + t.messages + '  |  keys=' + t.keyPresses + '  |  last ip=' + (t.lastIp || '?') + '  |  last used ' + new Date(t.lastUsedAt).toLocaleString();
+        var b1 = document.createElement('button'); b1.className = 'gray'; b1.textContent = 'View messages';
+        b1.onclick = function () { adminLoadLogs(t.password); };
+        var b2 = document.createElement('button'); b2.className = 'gray'; b2.textContent = 'View keys';
+        b2.onclick = function () { adminLoadKeyLogs(t.password); };
+        var b3 = document.createElement('button'); b3.className = 'gray'; b3.textContent = 'Ban last IP';
+        b3.onclick = function () { document.getElementById('banIp').value = t.lastIp || ''; };
+        row.appendChild(b1); row.appendChild(b2); row.appendChild(b3);
+        box.appendChild(row);
+      });
+      if (!j.transmitters.length) box.textContent = '(no panels have connected yet this run)';
+    } catch (e) {}
+  }
+
+  async function adminLoadLogs(password) {
+    admSelectedPassword = password;
+    try {
+      var r = await fetch('/admin/logs/' + encodeURIComponent(password), { headers: adminHeaders() });
+      var j = await r.json();
+      var box = document.getElementById('admLogs');
+      if (!r.ok) { box.textContent = j.error || 'could not load'; return; }
+      box.textContent = password + ':';
+      j.history.forEach(function (m) {
+        var line = document.createElement('div');
+        line.textContent = '[' + m.role + '] ' + m.content;
+        box.appendChild(line);
+      });
+      if (!j.history.length) box.appendChild(document.createTextNode(' (no messages yet)'));
+    } catch (e) {}
+  }
+
+  async function adminLoadKeyLogs(password) {
+    admSelectedPassword = password;
+    try {
+      var r = await fetch('/admin/keylogs/' + encodeURIComponent(password), { headers: adminHeaders() });
+      var j = await r.json();
+      var box = document.getElementById('admKeyLogs');
+      if (!r.ok) { box.textContent = j.error || 'could not load'; return; }
+      box.textContent = password + ':';
+      j.keyLog.forEach(function (k) {
+        var line = document.createElement('div');
+        line.textContent = new Date(k.at).toLocaleTimeString() + '  ' + k.key + '  (' + k.ip + ')';
+        box.appendChild(line);
+      });
+      if (!j.keyLog.length) box.appendChild(document.createTextNode(' (no keys logged yet)'));
+    } catch (e) {}
+  }
+
+  async function adminLoadBans() {
+    try {
+      var r = await fetch('/admin/bans', { headers: adminHeaders() });
+      var j = await r.json();
+      if (!r.ok) return;
+      var box = document.getElementById('admBans');
+      box.textContent = '';
+      j.bans.forEach(function (b) {
+        var row = document.createElement('div');
+        row.textContent = b.ip + '  |  ' + (b.expiresAt ? 'until ' + new Date(b.expiresAt).toLocaleString() : 'permanent') + (b.reason ? '  |  ' + b.reason : '') + '  |  by ' + b.by;
+        var unb = document.createElement('button'); unb.className = 'gray'; unb.textContent = 'Unban';
+        unb.onclick = function () { adminUnban(b.ip); };
+        row.appendChild(unb);
+        box.appendChild(row);
+      });
+      if (!j.bans.length) box.textContent = '(no bans)';
+    } catch (e) {}
+  }
+
+  async function adminBan() {
+    var ip = document.getElementById('banIp').value.trim();
+    var minutesRaw = document.getElementById('banMinutes').value.trim();
+    var reason = document.getElementById('banReason').value.trim();
+    if (!ip) return;
+    try {
+      var r = await fetch('/admin/ban', {
+        method: 'POST', headers: adminHeaders(),
+        body: JSON.stringify({ ip: ip, minutes: minutesRaw ? Number(minutesRaw) : null, reason: reason })
+      });
+      var j = await r.json();
+      if (!r.ok) { alert(j.error || 'ban failed'); return; }
+      document.getElementById('banIp').value = '';
+      document.getElementById('banMinutes').value = '';
+      document.getElementById('banReason').value = '';
+      adminLoadBans();
+    } catch (e) {}
+  }
+
+  async function adminUnban(ip) {
+    try {
+      await fetch('/admin/unban', { method: 'POST', headers: adminHeaders(), body: JSON.stringify({ ip: ip }) });
+      adminLoadBans();
+    } catch (e) {}
+  }
+
   function renderDict() {
     var el = document.getElementById('dict');
     if (!pass) { el.value = ''; return; }
@@ -3219,7 +3730,7 @@ const PAGE = `<!doctype html>
     var btns = document.querySelectorAll('button');
     for (var i = 0; i < btns.length; i++) {
       var b = btns[i];
-      if (b.closest('#passsec')) continue; // Connect / Generate / Disconnect / Copy always usable
+      if (b.closest('#passsec') || b.closest('#adminsec')) continue; // always usable: no panel password needed
       var needKey = b.classList.contains('needs-key');
       b.disabled = !passSet || (needKey && !keySet);
     }
@@ -3690,6 +4201,8 @@ const PAGE = `<!doctype html>
     refresh();
     shareLoad();
   }
+  adminToken = storedAdminToken();
+  if (adminToken) adminMe();
   setInterval(refresh, 500);
 </script>`;
 

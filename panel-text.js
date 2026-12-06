@@ -96,6 +96,11 @@ function givenPassword(req) {
 
 const PORT = 3000;
 
+// Routine polling endpoints (/out and /api/status) deliberately do not write
+// per-request console lines or activity-feed entries. Enable this only when
+// diagnosing keyboard transmitter payloads: PANEL_DEBUG_KEYBOARD=1.
+const DEBUG_KEYBOARD_REQUESTS = process.env.PANEL_DEBUG_KEYBOARD === '1';
+
 // ======================= SETTINGS =======================
 
 // Which clock circuit you have in the game (see the preset table below).
@@ -608,6 +613,8 @@ function outHandler(req, res) {
   const t = getTransmitter(password);
   t.outLastOk = Date.now();
   t.lastPollAt = Date.now();
+  // Poll statistics are kept in memory for the status UI; do not console-log
+  // every GET /out request (panels may poll several times per second).
   notePoll(t, req);
 
   // Remember what the game sent, for the diagnostics on the page.
@@ -3049,7 +3056,9 @@ function handleKeyboardEndpoint(req, res, routeName) {
       parsedBits: bits,
       receivedAt: new Date().toISOString(),
     };
-    console.log('[keyboard ' + bank.id + '] ' + JSON.stringify(t.lastKeyboardRequest));
+    if (DEBUG_KEYBOARD_REQUESTS) {
+      console.log('[keyboard ' + bank.id + '] ' + JSON.stringify(t.lastKeyboardRequest));
+    }
 
     if (bits === null) {
       noteAction(t, 'keyboard bank ' + bank.id + ' received unrecognized input format');
@@ -3341,6 +3350,8 @@ app.post('/api/cancel', (req, res) => {
 });
 
 app.get('/api/status', (req, res) => {
+  // This is a read-only status snapshot. It is intentionally not written to
+  // console output or the persistent activity feed.
   const t = req.transmitter;
   const fsInfo = fsStats(fsRoot(t));
   res.json({

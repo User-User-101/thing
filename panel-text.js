@@ -24,7 +24,8 @@
 //
 // FILESYSTEM: every password has its own small filesystem, saved as JSON on the computer
 // that runs this script (default: panel-data.json next to the script; change it with
-// PANEL_DATA=/some/path.json). Passwords are stored only as a SHA-256 hash.
+// PANEL_DATA=/some/path.json). Filesystem lookup uses a SHA-256 password hash. The raw
+// panel pass is held in server memory while the server runs so Admin can list it.
 //
 // SHARED FILES (NEW, stored on supabase.com):
 //   Every file uploaded to the shared store is visible to EVERYONE on this server. You can
@@ -232,8 +233,11 @@ const OS_SHORTEN_PROMPT =
 //
 // One transmitter per distinct "pass" header value.
 
-const transmitters = new Map(); // password -> transmitter
-const TRANSMITTER_IDLE_MS = 12 * 60 * 60 * 1000; // drop transmitters untouched for 12 h
+const transmitters = new Map(); // password -> live transmitter state
+// Retain every distinct panel password seen during this server run so Admin can still
+// see the full roster even after an idle transmitter's live state is pruned.
+const knownPanels = new Map(); // password -> { firstSeenAt, lastUsedAt, lastIp, mode }
+const TRANSMITTER_IDLE_MS = 12 * 60 * 60 * 1000; // live state is dropped after 12 h idle; roster remains
 // (The saved filesystem is NOT dropped with the transmitter; it lives in the data file.)
 
 function makeTransmitter(password) {
@@ -292,13 +296,45 @@ function makeTransmitter(password) {
 }
 
 function getTransmitter(password) {
+  const now = Date.now();
   let t = transmitters.get(password);
   if (!t) {
     t = makeTransmitter(password);
     transmitters.set(password, t);
   }
-  t.lastUsedAt = Date.now();
+  t.lastUsedAt = now;
+  let known = knownPanels.get(password);
+  if (!known) {
+    known = { firstSeenAt: now, lastUsedAt: now, lastIp: '', mode: t.mode };
+    knownPanels.set(password, known);
+  } else {
+    known.lastUsedAt = now;
+    known.mode = t.mode;
+  }
   return t;
+}
+
+function rememberPanelRequest(t, req) {
+  if (!t) return;
+  const now = Date.now();
+  let known = knownPanels.get(t.password);
+  if (!known) {
+    known = { firstSeenAt: t.createdAt || now, lastUsedAt: now, lastIp: '', mode: t.mode };
+    knownPanels.set(t.password, known);
+  }
+  known.lastUsedAt = now;
+  known.mode = t.mode;
+  if (req) {
+    const previousIp = known.lastIp || t.lastIp || '';
+    const ip = clientIp(req);
+    if (ip && ip !== '?') {
+      known.lastIp = ip;
+      t.lastIp = ip;
+      if (ip !== previousIp) {
+        recordActivity(t, 'connection', previousIp ? 'Panel connection IP changed' : 'Panel connected', req);
+      }
+    }
+  }
 }
 
 function pruneTransmitters() {
@@ -324,6 +360,11 @@ app.use('/api', (req, res, next) => {
     return res.status(400).json({ error: 'Password too long (max ' + MAX_PASSWORD_CHARS + ' characters).' });
   }
   req.transmitter = getTransmitter(password);
+  rememberPanelRequest(req.transmitter, req);
+  const isSharedInteraction = req.path === '/shared' || req.path.startsWith('/shared/');
+  if (req.method !== 'GET' || isSharedInteraction) {
+    recordActivity(req.transmitter, 'web-control', describeApiActivity(req), req);
+  }
   next();
 });
 
@@ -400,7 +441,7 @@ function notePoll(t, req) {
   t.pollLog.push(now);
   while (t.pollLog.length && now - t.pollLog[0] > 10000) t.pollLog.shift();
   const ip = clientIp(req);
-  t.lastIp = ip;
+  rememberPanelRequest(t, req);
   const who = ip + ' / ' + String(req.headers['user-agent'] || 'no-agent').slice(0, 40);
   t.pollClients.set(who, (t.pollClients.get(who) || 0) + 1);
   if (t.pollClients.size > 20) t.pollClients.delete(t.pollClients.keys().next().value);
@@ -511,7 +552,8 @@ function readInputBits(req) {
 }
 
 function noteAction(t, text) {
-  t.lastAction = new Date().toLocaleTimeString() + ' ' + text;
+  const now = Date.now();
+  t.lastAction = new Date(now).toLocaleTimeString() + '.' + String(now % 1000).padStart(3, '0') + ' ' + text;
 }
 
 // INTERRUPT: stop whatever is being drawn and forget any answer still being written.
@@ -578,9 +620,13 @@ function outHandler(req, res) {
   // Read the current transmitter input snapshot.
   const bits = readInputBits(req);
   let osButtonHandled = false;
+  const previousAction = t.lastAction;
 
   if (bits !== null) {
     osButtonHandled = handleControlPins(t, bits);
+    if (t.lastAction && (t.lastAction !== previousAction || osButtonHandled)) {
+      recordActivity(t, 'panel-control', t.lastAction, req);
+    }
   } else {
     // A poll with no input payload is the transmitter's released/idle state.
     // Reset only the edge-detection baseline: do NOT call osKey and do NOT
@@ -741,6 +787,10 @@ async function askGroq(t, message, hist = t.history, style = PANEL_CHAT) {
 // ======================= CONVERSATION HELPERS =======================
 
 function pushHistory(t, role, content, ip = '') {
+  if (role === 'user') {
+    const known = knownPanels.get(t.password);
+    if (known) known.messages = (known.messages || 0) + 1;
+  }
   if (!Array.isArray(t.messageMeta)) t.messageMeta = [];
   // Keep metadata aligned with any history created before this feature was added.
   while (t.messageMeta.length < t.history.length) t.messageMeta.push({ ip: '', at: 0 });
@@ -838,7 +888,9 @@ function loadStore() {
     for (const key of Object.keys(profiles)) adminProfiles.set(key, profiles[key]);
     const bans = (data && data.ipBans) || {};
     for (const key of Object.keys(bans)) ipBans.set(key, bans[key]);
-    if (adminProfiles.size || ipBans.size) {
+    const savedActivity = Array.isArray(data && data.activityLog) ? data.activityLog : [];
+    activityLog.push(...savedActivity.filter((x) => x && typeof x === 'object').slice(-MAX_ACTIVITY_LOG));
+    if (adminProfiles.size || ipBans.size || activityLog.length) {
       console.log('Admin: loaded ' + adminProfiles.size + ' admin profile(s) and ' + ipBans.size + ' ban record(s).');
     }
   } catch (e) {
@@ -860,6 +912,7 @@ function saveNow() {
       filesystems: Object.fromEntries(filesystems),
       adminProfiles: Object.fromEntries(adminProfiles),
       ipBans: Object.fromEntries(ipBans),
+      activityLog: activityLog.slice(-MAX_ACTIVITY_LOG),
     }));
     nodeFs.renameSync(tmp, DATA_FILE);
   } catch (e) {
@@ -1212,6 +1265,57 @@ const adminProfiles = new Map();   // username (lowercase) -> { username, salt, 
 const ipBans = new Map();          // ip -> { reason, by, bannedAt, expiresAt (ms or null = forever) }
 const adminTokens = new Map();     // token -> { username, expiresAt }
 const verifyTokens = new Map();    // short-lived token proving the code was entered correctly
+const activityLog = [];            // persisted global activity; stores panel IDs, not raw passwords
+const MAX_ACTIVITY_LOG = 10000;
+
+function panelIdForPassword(password) {
+  return crypto.createHash('sha256').update('panel-activity:' + String(password || '')).digest('hex').slice(0, 16);
+}
+
+function recordActivity(t, event, detail, req) {
+  const password = t && t.password ? t.password : '';
+  const ip = req ? clientIp(req) : (t && t.lastIp ? t.lastIp : '');
+  const panelId = password ? panelIdForPassword(password) : '';
+  const item = {
+    id: crypto.randomBytes(8).toString('hex'),
+    at: Date.now(),
+    panelId,
+    ip: String(ip || '').slice(0, 80),
+    event: String(event || 'interaction').slice(0, 48),
+    detail: String(detail || '').replace(/[\r\n\t]+/g, ' ').slice(0, 240),
+    source: req ? (String(req.method || '') + ' ' + String(req.path || '')).slice(0, 120) : 'panel-input',
+  };
+  activityLog.push(item);
+  if (activityLog.length > MAX_ACTIVITY_LOG) activityLog.splice(0, activityLog.length - MAX_ACTIVITY_LOG);
+  scheduleSave();
+  return item;
+}
+
+function describeApiActivity(req) {
+  const path = String(req.path || '');
+  const b = req.body && typeof req.body === 'object' ? req.body : {};
+  const clip = (v, max = 90) => String(v === undefined || v === null ? '' : v).replace(/[\r\n\t]+/g, ' ').trim().slice(0, max);
+  if (path === '/chat') return 'Chat message: ' + (clip(b.message) || '(empty request)');
+  if (path === '/os/key') return 'OS key: ' + clip(b.key, 24);
+  if (path === '/os/mode') return 'Changed panel mode to ' + (b.mode === 'os' ? 'OS' : 'AI');
+  if (path === '/prompt') return 'Changed AI prompt (' + clip(b.prompt, 2000).length + ' characters)';
+  if (path === '/key') return clip(b.key) ? 'Set/checked Groq API key (secret not recorded)' : 'Forgot Groq API key';
+  if (path === '/text') return 'Sent text to panel: ' + clip(b.text);
+  if (path === '/code') return 'Sent display code ' + clip(b.code, 12);
+  if (path === '/sweep') return 'Started display sweep ' + clip(b.from, 12) + ' to ' + clip(b.to, 12);
+  if (path === '/hold') return 'Held display value ' + clip(b.value, 16);
+  if (path === '/release') return 'Released held display value';
+  if (path === '/clear') return 'Cleared display';
+  if (path === '/interrupt') return 'Interrupted current response';
+  if (path === '/redo') return 'Requested a new AI response';
+  if (path === '/memory/clear') return 'Cleared conversation memory';
+  if (path === '/cancel') return 'Cancelled queued output';
+  if (path === '/shared') return 'Shared file upload: ' + clip(b.name, 40);
+  if (path.startsWith('/shared/') && req.method === 'DELETE') return 'Unpublished shared file: ' + clip(path.slice('/shared/'.length), 40);
+  if (path.startsWith('/shared/') && req.method === 'GET') return 'Opened shared file: ' + clip(path.slice('/shared/'.length), 40);
+  if (path === '/shared' && req.method === 'GET') return 'Searched shared files: ' + clip(req.query && req.query.q, 60);
+  return String(req.method || 'request') + ' ' + path;
+}
 
 const ADMIN_TOKEN_TTL_MS = 12 * 60 * 60 * 1000;   // admin login session: 12 h
 const VERIFY_TOKEN_TTL_MS = 10 * 60 * 1000;       // code -> registration window: 10 min
@@ -1370,18 +1474,38 @@ app.post('/admin/unban', (req, res) => {
 app.get('/admin/transmitters', (req, res) => {
   if (!requireAdmin(req, res)) return;
   const list = [];
-  for (const [password, t] of transmitters) {
+  for (const [password, known] of knownPanels) {
+    const t = transmitters.get(password) || null;
     list.push({
       password,
-      mode: t.mode,
-      createdAt: t.createdAt,
-      lastUsedAt: t.lastUsedAt,
-      messages: t.history.length,
-      keyPresses: (t.keyLog || []).length,
-      lastIp: t.lastIp || null,
+      panelId: panelIdForPassword(password),
+      active: !!t,
+      mode: t ? t.mode : (known.mode || 'unknown'),
+      createdAt: t ? t.createdAt : known.firstSeenAt,
+      lastUsedAt: t ? t.lastUsedAt : known.lastUsedAt,
+      messages: Math.max(known.messages || 0, t ? t.history.filter((message) => message.role === 'user').length : 0),
+      keyPresses: Math.max(known.keyPresses || 0, t ? (t.keyLog || []).length : 0),
+      lastIp: (t && t.lastIp) || known.lastIp || null,
     });
   }
   res.json({ ok: true, transmitters: list.sort((a, c) => c.lastUsedAt - a.lastUsedAt) });
+});
+
+// ---- Global activity feed across every panel password ----
+// Activity rows contain a one-way panel ID. Active/recent panel passwords are joined
+// from the in-memory roster only when an authenticated admin requests this endpoint.
+app.get('/admin/activity', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const rawLimit = Number(req.query.limit || 400);
+  const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(1500, Math.floor(rawLimit))) : 400;
+  const passwordsById = new Map();
+  for (const password of knownPanels.keys()) passwordsById.set(panelIdForPassword(password), password);
+  const events = activityLog.slice(-limit).reverse().map((item) => ({
+    ...item,
+    password: item.panelId ? (passwordsById.get(item.panelId) || '') : '',
+    panelLabel: item.panelId ? ('Panel ' + item.panelId.slice(0, 8)) : 'Server/admin',
+  }));
+  res.json({ ok: true, total: activityLog.length, events });
 });
 
 // ---- Message logs (AI-mode chat history) for one panel/password ----
@@ -1407,8 +1531,12 @@ function logKey(t, key, req) {
   if (!Array.isArray(t.keyLog)) t.keyLog = [];
   const ip = clientIp(req);
   t.lastIp = ip;
+  rememberPanelRequest(t, req);
   t.keyLog.push({ at: Date.now(), key, ip });
   if (t.keyLog.length > MAX_KEY_LOG) t.keyLog.splice(0, t.keyLog.length - MAX_KEY_LOG);
+  const known = knownPanels.get(t.password);
+  if (known) known.keyPresses = (known.keyPresses || 0) + 1;
+  recordActivity(t, 'keyboard', 'Key ' + String(key) + ' (' + (t.mode === 'os' ? t.os.app : 'AI mode') + ')', req);
 }
 
 // ======================= AI CHAT (OS app) =======================
@@ -1416,8 +1544,9 @@ function logKey(t, key, req) {
 // Ask the AI for the OS "ai chat" app. Draws "thinking...", then the reply (or an error
 // message), and never throws. The typed draft is kept until an answer arrives.
 async function runOsChat(t, message, messageIp = '') {
-  const myGen = ++t.chatGen;
   const senderIp = String(messageIp || t.lastIp || '').trim();
+  recordActivity(t, 'chat-message', 'OS AI chat message: ' + String(message || '').slice(0, 150), null);
+  const myGen = ++t.chatGen;
   t.chatBusy = true;
   t.os.ai.shown = false;
   t.os.ai.text = '';
@@ -2776,6 +2905,7 @@ function keyboardEnter(t) {
   }
 
   if (os.app === 'term') {
+    recordActivity(t, 'terminal-command', 'Ran terminal command: ' + String(os.term.buf || '').slice(0, 150), null);
     runCommand(t);
     if (t.os.power) redrawOS(t); // 'off' must leave the clear frame intact
     noteAction(t, 'keyboard ENTER ran terminal command');
@@ -2889,7 +3019,9 @@ function inputPanel(req, res) {
     res.status(400).json({ value: '00000000', error: 'Password too long (max ' + MAX_PASSWORD_CHARS + ' characters).' });
     return null;
   }
-  return getTransmitter(password);
+  const t = getTransmitter(password);
+  rememberPanelRequest(t, req);
+  return t;
 }
 
 // KEYBOARD INPUT ROUTES
@@ -3328,6 +3460,9 @@ const PAGE = `<!doctype html>
   .dm-ban { background:#a53535; padding:.25rem .55rem; font-size:.78rem; margin:0; }
   .dm-foot { display:flex; justify-content:space-between; align-items:center; gap:.5rem; padding:.6rem 1rem; border-top:1px solid #414652; }
   .dm-empty { color:#aab1bf; text-align:center; padding:2rem .5rem; }
+  .activity-row { border:1px solid #383d47; border-radius:8px; padding:.55rem; margin:.45rem 0; overflow-wrap:anywhere; }
+  .activity-meta { color:#9fa8b7; font-size:.78rem; margin-top:.2rem; }
+  .activity-row button { margin-top:.35rem; }
   .typebox input { width:100%; box-sizing:border-box; }
   #osletters button { min-width:2.1rem; padding:.35rem .4rem; }
 </style>
@@ -3458,9 +3593,15 @@ const PAGE = `<!doctype html>
     <div class="st" id="admWho"></div>
     <button class="gray" onclick="adminLogout()">Log out of admin</button>
 
-    <h2 style="margin-top:1rem">Panels</h2>
+    <h2 style="margin-top:1rem">Panels and passwords</h2>
+    <small>Every distinct panel password seen since this server started is listed below, including panels whose live state has gone idle. Passwords are held in server memory for this roster; they are not written into the activity log or saved to disk.</small>
     <button class="gray" onclick="adminLoadTransmitters()">Refresh panel list</button>
     <div id="admTransmitters" class="st"></div>
+
+    <h2 style="margin-top:1rem">All-panel activity</h2>
+    <small>Live feed of actual panel actions, typed keys, messages, and web/API controls (up to the newest 10,000 events). Routine display polling is excluded. Activity history and IP addresses are saved in the local panel-data file.</small>
+    <button class="gray" onclick="adminLoadActivity()">Refresh all-panel activity</button>
+    <div id="admActivity" class="st"><div>(activity will appear here)</div></div>
 
     <h2 style="margin-top:1rem">Direct messages</h2>
     <small>Choose a panel above and open its message thread. Each user message shows the IP address recorded when it was sent, with a Ban IP button beside it.</small>
@@ -3600,6 +3741,7 @@ const PAGE = `<!doctype html>
     document.getElementById('adminLoggedIn').style.display = '';
     document.getElementById('admWho').textContent = 'logged in as ' + username;
     adminLoadTransmitters();
+    adminLoadActivity();
     adminLoadBans();
   }
 
@@ -3681,18 +3823,74 @@ const PAGE = `<!doctype html>
       box.textContent = '';
       j.transmitters.forEach(function (t) {
         var row = document.createElement('div');
-        row.textContent = t.password + '  |  mode=' + t.mode + '  |  msgs=' + t.messages + '  |  keys=' + t.keyPresses + '  |  last ip=' + (t.lastIp || '?') + '  |  last used ' + new Date(t.lastUsedAt).toLocaleString();
+        row.className = 'activity-row';
+        var label = document.createElement('div');
+        label.textContent = 'PASSWORD: ' + t.password + '  |  ' + (t.active ? 'active' : 'idle/pruned') + '  |  mode=' + t.mode + '  |  msgs=' + t.messages + '  |  keys=' + t.keyPresses + '  |  last IP=' + (t.lastIp || '?') + '  |  last used ' + new Date(t.lastUsedAt).toLocaleString();
+        row.appendChild(label);
+        var copyPass = document.createElement('button'); copyPass.className = 'gray'; copyPass.textContent = 'Copy password';
+        copyPass.onclick = function () {
+          if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(t.password).catch(function () {});
+          else { var temp = document.createElement('textarea'); temp.value = t.password; document.body.appendChild(temp); temp.select(); try { document.execCommand('copy'); } catch (e) {} temp.remove(); }
+        };
         var b1 = document.createElement('button'); b1.className = 'gray'; b1.textContent = 'Open DMs';
         b1.onclick = function () { adminLoadLogs(t.password); };
         var b2 = document.createElement('button'); b2.className = 'gray'; b2.textContent = 'View keys';
         b2.onclick = function () { adminLoadKeyLogs(t.password); };
         var b3 = document.createElement('button'); b3.className = 'gray'; b3.textContent = 'Ban last IP';
         b3.onclick = function () { document.getElementById('banIp').value = t.lastIp || ''; };
-        row.appendChild(b1); row.appendChild(b2); row.appendChild(b3);
+        row.appendChild(copyPass); row.appendChild(b1); row.appendChild(b2); row.appendChild(b3);
         box.appendChild(row);
       });
       if (!j.transmitters.length) box.textContent = '(no panels have connected yet this run)';
     } catch (e) {}
+  }
+
+  async function adminLoadActivity() {
+    var box = document.getElementById('admActivity');
+    if (!box || !adminToken) return;
+    try {
+      var r = await fetch('/admin/activity?limit=500', { headers: adminHeaders() });
+      var j = await r.json();
+      if (!r.ok) { if (r.status === 401) adminShowLoggedOut(); return; }
+      box.textContent = '';
+      (j.events || []).forEach(function (ev) {
+        var row = document.createElement('div');
+        row.className = 'activity-row';
+        var main = document.createElement('div');
+        main.textContent = '[' + new Date(ev.at).toLocaleString() + '] ' + ev.event + ': ' + ev.detail;
+        row.appendChild(main);
+        var meta = document.createElement('div');
+        meta.className = 'activity-meta';
+        meta.textContent = (ev.password ? 'PASSWORD: ' + ev.password : ev.panelLabel) + ' | IP: ' + (ev.ip || 'not recorded') + ' | ' + (ev.source || 'panel-input');
+        row.appendChild(meta);
+        if (ev.ip && ev.ip !== '?' && (ev.ip.indexOf('.') >= 0 || ev.ip.indexOf(':') >= 0)) {
+          var ban = document.createElement('button');
+          ban.className = 'dm-ban';
+          ban.type = 'button';
+          ban.textContent = 'Ban this IP';
+          ban.onclick = function () { adminBanFromActivity(ev.ip, ev); };
+          row.appendChild(ban);
+        }
+        box.appendChild(row);
+      });
+      if (!j.events || !j.events.length) box.textContent = '(no activity recorded yet)';
+      var count = document.createElement('div');
+      count.className = 'activity-meta';
+      count.textContent = 'Showing ' + ((j.events || []).length) + ' newest event(s); retained total: ' + (j.total || 0);
+      box.appendChild(count);
+    } catch (e) {
+      box.textContent = 'Could not load activity: ' + e.message;
+    }
+  }
+
+  function adminBanFromActivity(ip, ev) {
+    ip = String(ip || '').trim();
+    if (!ip) return;
+    var minutesRaw = document.getElementById('banMinutes').value.trim();
+    var reason = document.getElementById('banReason').value.trim() || ('Banned from activity log: ' + String(ev && ev.event || 'panel activity'));
+    var duration = minutesRaw ? ('for ' + minutesRaw + ' minute(s)') : 'permanently';
+    if (!window.confirm('Ban IP ' + ip + ' ' + duration + '?')) return;
+    adminSubmitBan(ip, minutesRaw, reason);
   }
 
   function adminCloseDM() {
@@ -4354,6 +4552,13 @@ const PAGE = `<!doctype html>
   }
   adminToken = storedAdminToken();
   if (adminToken) adminMe();
+  setInterval(function () {
+    var area = document.getElementById('adminLoggedIn');
+    if (adminToken && area && area.style.display !== 'none') {
+      adminLoadActivity();
+      adminLoadTransmitters();
+    }
+  }, 5000);
   document.addEventListener('keydown', function (e) {
     if (e.key === 'Escape') adminCloseDM();
   });
@@ -4384,6 +4589,8 @@ app.listen(PORT, () => {
   console.log('  Headers dictionary:  ' + dictionary);
   console.log('  Use the SAME pass value on the display transmitter and all four keyboard transmitters.');
   console.log('  Different pass values still create separate panels (each with its own saved files).');
+  console.log('  Admin activity feed records panel actions, key presses and API controls across all panel passwords.');
+  console.log('  Admin panel-password roster is kept in memory for this server run; activity records store only a one-way panel ID.');
   console.log('  The page itself is open. Type the same password into it to control that panel.');
   console.log('  Simulated OS: switch a panel to OS mode in section 5 of the page.');
   console.log('  Saved files live in: ' + DATA_FILE);

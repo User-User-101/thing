@@ -47,6 +47,7 @@ const express = require('express');
 const nodeFs = require('fs');
 const nodePath = require('path');
 const crypto = require('crypto');
+const net = require('net');
 
 const app = express();
 app.set('trust proxy', true); // so req.ip reflects X-Forwarded-For behind a tunnel/proxy
@@ -270,8 +271,10 @@ function makeTransmitter(password) {
     fsKey: '',
 
     // ---- conversation ----
-    history: [],
+    history: [],                 // model-facing role/content records
+    messageMeta: [],             // parallel metadata; keeps IPs out of Groq API payloads
     lastUserMessage: '',
+    lastUserIp: '',
 
     // ---- AI ----
     chatBusy: false,
@@ -526,7 +529,7 @@ function redoResponse(t) {
   if (t.chatBusy) return noteAction(t, 'REDO ignored (still working)');
   t.queue = []; // stop drawing the old answer right away
   noteAction(t, 'REDO');
-  runChat(t, t.lastUserMessage, true).catch((e) => {
+  runChat(t, t.lastUserMessage, true, t.lastUserIp || t.lastIp).catch((e) => {
     noteAction(t, 'REDO failed: ' + e.message);
     console.error('Redo failed:', e.message);
   });
@@ -737,10 +740,18 @@ async function askGroq(t, message, hist = t.history, style = PANEL_CHAT) {
 
 // ======================= CONVERSATION HELPERS =======================
 
-function pushHistory(t, role, content) {
+function pushHistory(t, role, content, ip = '') {
+  if (!Array.isArray(t.messageMeta)) t.messageMeta = [];
+  // Keep metadata aligned with any history created before this feature was added.
+  while (t.messageMeta.length < t.history.length) t.messageMeta.push({ ip: '', at: 0 });
   t.history.push({ role, content });
+  t.messageMeta.push({ ip: role === 'user' ? String(ip || '') : '', at: Date.now() });
   const cap = MAX_HISTORY_TURNS * 2;
-  if (t.history.length > cap) t.history = t.history.slice(-cap);
+  if (t.history.length > cap) {
+    const excess = t.history.length - cap;
+    t.history = t.history.slice(excess);
+    t.messageMeta = t.messageMeta.slice(excess);
+  }
 }
 
 function abandonChat(t) {
@@ -750,16 +761,20 @@ function abandonChat(t) {
 
 function clearHistory(t) {
   t.history = [];
+  t.messageMeta = [];
   t.lastUserMessage = ''; // nothing left to redo
+  t.lastUserIp = '';
   abandonChat(t);         // an answer still being written must not bring it back
 }
 
 // Ask the AI and put the exchange on the panel. Used by the web page (/api/chat) and
 // by the REDO pin. redo = true replaces the last exchange instead of adding a new one.
-async function runChat(t, message, redo = false) {
+async function runChat(t, message, redo = false, messageIp = '') {
   const myGen = ++t.chatGen;
   t.chatBusy = true;
+  const senderIp = String(messageIp || t.lastIp || '').trim();
   const base = redo ? t.history.slice(0, -2) : t.history; // redo: leave out the old answer
+  const baseMeta = redo ? (t.messageMeta || []).slice(0, -2) : (t.messageMeta || []).slice();
   let reply;
   try {
     reply = await askGroq(t, message, base);
@@ -768,10 +783,14 @@ async function runChat(t, message, redo = false) {
   }
   if (myGen !== t.chatGen) return { interrupted: true };
 
-  if (redo) t.history = base.slice();
-  pushHistory(t, 'user', message);
+  if (redo) {
+    t.history = base.slice();
+    t.messageMeta = baseMeta.slice();
+  }
+  pushHistory(t, 'user', message, senderIp);
   pushHistory(t, 'assistant', reply);
   t.lastUserMessage = message;
+  t.lastUserIp = senderIp;
 
   t.queue = []; // the new message replaces whatever was still being drawn
   if (CLEAR_BEFORE_TEXT) t.queue.push(...clearFrames());
@@ -1325,6 +1344,7 @@ app.post('/admin/ban', (req, res) => {
   const b = req.body || {};
   const ip = String(b.ip || '').trim();
   if (!ip) return res.status(400).json({ error: 'Give an ip.' });
+  if (net.isIP(ip) === 0) return res.status(400).json({ error: 'That does not look like a valid IPv4 or IPv6 address.' });
   if (ip === clientIp(req)) {
     return res.status(400).json({ error: 'That is your own current IP - refusing, so you cannot lock yourself out by mistake.' });
   }
@@ -1369,7 +1389,9 @@ app.get('/admin/logs/:password', (req, res) => {
   if (!requireAdmin(req, res)) return;
   const t = transmitters.get(req.params.password);
   if (!t) return res.status(404).json({ error: 'No panel is using that password right now.' });
-  res.json({ ok: true, password: req.params.password, history: t.history });
+  const meta = Array.isArray(t.messageMeta) ? t.messageMeta : [];
+  const history = t.history.map((message, index) => Object.assign({}, message, meta[index] || { ip: '', at: 0 }));
+  res.json({ ok: true, password: req.params.password, history });
 });
 
 // ---- Key logs (every keypress sent to a panel's simulated OS) for one panel/password ----
@@ -1393,8 +1415,9 @@ function logKey(t, key, req) {
 
 // Ask the AI for the OS "ai chat" app. Draws "thinking...", then the reply (or an error
 // message), and never throws. The typed draft is kept until an answer arrives.
-async function runOsChat(t, message) {
+async function runOsChat(t, message, messageIp = '') {
   const myGen = ++t.chatGen;
+  const senderIp = String(messageIp || t.lastIp || '').trim();
   t.chatBusy = true;
   t.os.ai.shown = false;
   t.os.ai.text = '';
@@ -1421,9 +1444,10 @@ async function runOsChat(t, message) {
     console.error('AI chat failed:', error);
     return { error };
   }
-  pushHistory(t, 'user', message);
+  pushHistory(t, 'user', message, senderIp);
   pushHistory(t, 'assistant', reply);
   t.lastUserMessage = message;
+  t.lastUserIp = senderIp;
   os.ai.notice = '';
   os.ai.draft = '';
   os.ai.text = reply;
@@ -3049,7 +3073,7 @@ app.post('/api/chat', async (req, res) => {
     const message = normalizeText(req.body.message || '').trim().slice(0, MAX_INPUT_CHARS);
     if (!message) return res.status(400).json({ error: 'Type a message first.' });
 
-    const result = await runOsChat(t, message);
+    const result = await runOsChat(t, message, clientIp(req));
     if (result.error) return res.status(502).json({ error: result.error });
     if (result.interrupted) {
       return res.json({ reply: '(interrupted)', interrupted: true, queued: t.queue.length, memory: t.history.length / 2 });
@@ -3065,7 +3089,7 @@ app.post('/api/chat', async (req, res) => {
 
   let result;
   try {
-    result = await runChat(t, message);
+    result = await runChat(t, message, false, clientIp(req));
   } catch (e) {
     return res.status(502).json({ error: e.message });
   }
@@ -3289,6 +3313,21 @@ const PAGE = `<!doctype html>
   pre.screen { background:#000; color:#7f7; font-family:monospace; font-size:1.2rem; line-height:1.3; letter-spacing:.15em; white-space:pre; padding:.6rem .8rem; border-radius:8px; margin:.4rem .2rem; min-height:3.6rem; overflow-x:auto; }
   .keys button { min-width:5.2rem; }
   .typebox { margin:.6rem 0; }
+  .dm-overlay { position:fixed; inset:0; z-index:10000; background:rgba(0,0,0,.78); display:none; align-items:center; justify-content:center; padding:1rem; box-sizing:border-box; }
+  .dm-window { width:min(720px, 100%); max-height:88vh; background:#17191e; border:1px solid #454a55; border-radius:14px; box-shadow:0 18px 60px rgba(0,0,0,.6); display:flex; flex-direction:column; overflow:hidden; }
+  .dm-head { display:flex; justify-content:space-between; align-items:center; gap:.7rem; padding:.75rem 1rem; background:#222630; border-bottom:1px solid #414652; }
+  .dm-head strong { display:block; overflow-wrap:anywhere; }
+  .dm-sub { color:#aab1bf; font-size:.78rem; margin-top:.15rem; }
+  .dm-messages { overflow-y:auto; padding:1rem; display:flex; flex-direction:column; gap:.7rem; min-height:180px; }
+  .dm-message { max-width:88%; border-radius:12px; padding:.65rem .8rem; overflow-wrap:anywhere; white-space:pre-wrap; }
+  .dm-message.user { align-self:flex-start; background:#29384b; border:1px solid #405874; }
+  .dm-message.assistant { align-self:flex-end; background:#303238; border:1px solid #4a4d55; }
+  .dm-message .dm-role { font-size:.75rem; color:#c2cada; font-weight:700; margin-bottom:.3rem; }
+  .dm-message .dm-content { line-height:1.4; }
+  .dm-meta { display:flex; align-items:center; gap:.45rem; flex-wrap:wrap; margin-top:.5rem; color:#bec6d3; font-size:.75rem; }
+  .dm-ban { background:#a53535; padding:.25rem .55rem; font-size:.78rem; margin:0; }
+  .dm-foot { display:flex; justify-content:space-between; align-items:center; gap:.5rem; padding:.6rem 1rem; border-top:1px solid #414652; }
+  .dm-empty { color:#aab1bf; text-align:center; padding:2rem .5rem; }
   .typebox input { width:100%; box-sizing:border-box; }
   #osletters button { min-width:2.1rem; padding:.35rem .4rem; }
 </style>
@@ -3423,8 +3462,8 @@ const PAGE = `<!doctype html>
     <button class="gray" onclick="adminLoadTransmitters()">Refresh panel list</button>
     <div id="admTransmitters" class="st"></div>
 
-    <h2 style="margin-top:1rem">Message log (AI chat)</h2>
-    <div id="admLogs" class="st"></div>
+    <h2 style="margin-top:1rem">Direct messages</h2>
+    <small>Choose a panel above and open its message thread. Each user message shows the IP address recorded when it was sent, with a Ban IP button beside it.</small>
 
     <h2 style="margin-top:1rem">Key log</h2>
     <div id="admKeyLogs" class="st"></div>
@@ -3440,6 +3479,23 @@ const PAGE = `<!doctype html>
     <div id="admBans" class="st"></div>
   </div>
 </section>
+
+<div id="dmModal" class="dm-overlay" style="display:none" role="dialog" aria-modal="true" aria-labelledby="dmTitle">
+  <div class="dm-window">
+    <div class="dm-head">
+      <div>
+        <strong id="dmTitle">Direct messages</strong>
+        <div id="dmSubtitle" class="dm-sub"></div>
+      </div>
+      <button class="gray" onclick="adminCloseDM()">Close</button>
+    </div>
+    <div id="dmMessages" class="dm-messages"><div class="dm-empty">Select a panel to open its messages.</div></div>
+    <div class="dm-foot">
+      <small id="dmStatus">Admin-only message history</small>
+      <button class="gray" id="dmRefresh" onclick="adminLoadLogs(admSelectedPassword)">Refresh messages</button>
+    </div>
+  </div>
+</div>
 
 <details>
   <summary>Manual tools</summary>
@@ -3626,7 +3682,7 @@ const PAGE = `<!doctype html>
       j.transmitters.forEach(function (t) {
         var row = document.createElement('div');
         row.textContent = t.password + '  |  mode=' + t.mode + '  |  msgs=' + t.messages + '  |  keys=' + t.keyPresses + '  |  last ip=' + (t.lastIp || '?') + '  |  last used ' + new Date(t.lastUsedAt).toLocaleString();
-        var b1 = document.createElement('button'); b1.className = 'gray'; b1.textContent = 'View messages';
+        var b1 = document.createElement('button'); b1.className = 'gray'; b1.textContent = 'Open DMs';
         b1.onclick = function () { adminLoadLogs(t.password); };
         var b2 = document.createElement('button'); b2.className = 'gray'; b2.textContent = 'View keys';
         b2.onclick = function () { adminLoadKeyLogs(t.password); };
@@ -3639,21 +3695,95 @@ const PAGE = `<!doctype html>
     } catch (e) {}
   }
 
+  function adminCloseDM() {
+    document.getElementById('dmModal').style.display = 'none';
+  }
+
   async function adminLoadLogs(password) {
+    if (!password) return;
     admSelectedPassword = password;
+    var modal = document.getElementById('dmModal');
+    var box = document.getElementById('dmMessages');
+    document.getElementById('dmTitle').textContent = 'Direct messages';
+    document.getElementById('dmSubtitle').textContent = 'Panel password: ' + password;
+    document.getElementById('dmStatus').textContent = 'Loading message history...';
+    box.textContent = '';
+    var loading = document.createElement('div');
+    loading.className = 'dm-empty';
+    loading.textContent = 'Loading messages...';
+    box.appendChild(loading);
+    modal.style.display = 'flex';
+
     try {
       var r = await fetch('/admin/logs/' + encodeURIComponent(password), { headers: adminHeaders() });
       var j = await r.json();
-      var box = document.getElementById('admLogs');
-      if (!r.ok) { box.textContent = j.error || 'could not load'; return; }
-      box.textContent = password + ':';
-      j.history.forEach(function (m) {
-        var line = document.createElement('div');
-        line.textContent = '[' + m.role + '] ' + m.content;
-        box.appendChild(line);
+      box.textContent = '';
+      if (!r.ok) {
+        var errorLine = document.createElement('div');
+        errorLine.className = 'dm-empty';
+        errorLine.textContent = j.error || 'Could not load messages.';
+        box.appendChild(errorLine);
+        document.getElementById('dmStatus').textContent = 'Unable to load';
+        if (r.status === 401) adminShowLoggedOut();
+        return;
+      }
+
+      var messages = Array.isArray(j.history) ? j.history : [];
+      messages.forEach(function (m) {
+        var isUser = m.role === 'user';
+        var bubble = document.createElement('div');
+        bubble.className = 'dm-message ' + (isUser ? 'user' : 'assistant');
+
+        var role = document.createElement('div');
+        role.className = 'dm-role';
+        role.textContent = isUser ? 'Message from panel user' : 'Assistant reply';
+        bubble.appendChild(role);
+
+        var content = document.createElement('div');
+        content.className = 'dm-content';
+        content.textContent = String(m.content || '');
+        bubble.appendChild(content);
+
+        var meta = document.createElement('div');
+        meta.className = 'dm-meta';
+        if (m.at) {
+          var time = document.createElement('span');
+          time.textContent = new Date(m.at).toLocaleString();
+          meta.appendChild(time);
+        }
+        if (isUser) {
+          var ipLabel = document.createElement('span');
+          var ip = String(m.ip || '').trim();
+          ipLabel.textContent = ip ? 'IP: ' + ip : 'IP: not recorded for this older message';
+          meta.appendChild(ipLabel);
+          if (ip && (ip.indexOf('.') >= 0 || ip.indexOf(':') >= 0)) {
+            var ban = document.createElement('button');
+            ban.className = 'dm-ban';
+            ban.type = 'button';
+            ban.textContent = 'Ban IP';
+            ban.onclick = function () { adminBanFromMessage(ip); };
+            meta.appendChild(ban);
+          }
+        }
+        if (meta.childNodes.length) bubble.appendChild(meta);
+        box.appendChild(bubble);
       });
-      if (!j.history.length) box.appendChild(document.createTextNode(' (no messages yet)'));
-    } catch (e) {}
+      if (!messages.length) {
+        var empty = document.createElement('div');
+        empty.className = 'dm-empty';
+        empty.textContent = 'No messages have been sent from this panel yet.';
+        box.appendChild(empty);
+      }
+      document.getElementById('dmStatus').textContent = messages.length + ' message(s)';
+      box.scrollTop = box.scrollHeight;
+    } catch (e) {
+      box.textContent = '';
+      var failed = document.createElement('div');
+      failed.className = 'dm-empty';
+      failed.textContent = 'Could not load messages: ' + e.message;
+      box.appendChild(failed);
+      document.getElementById('dmStatus').textContent = 'Connection error';
+    }
   }
 
   async function adminLoadKeyLogs(password) {
@@ -3692,23 +3822,44 @@ const PAGE = `<!doctype html>
     } catch (e) {}
   }
 
-  async function adminBan() {
-    var ip = document.getElementById('banIp').value.trim();
-    var minutesRaw = document.getElementById('banMinutes').value.trim();
-    var reason = document.getElementById('banReason').value.trim();
-    if (!ip) return;
+  async function adminSubmitBan(ip, minutesRaw, reason) {
     try {
       var r = await fetch('/admin/ban', {
         method: 'POST', headers: adminHeaders(),
         body: JSON.stringify({ ip: ip, minutes: minutesRaw ? Number(minutesRaw) : null, reason: reason })
       });
       var j = await r.json();
-      if (!r.ok) { alert(j.error || 'ban failed'); return; }
+      if (!r.ok) { alert(j.error || 'Ban failed.'); return false; }
+      alert(j.message || ('Banned ' + ip + '.'));
+      await adminLoadBans();
+      return true;
+    } catch (e) {
+      alert('Ban request failed: ' + e.message);
+      return false;
+    }
+  }
+
+  async function adminBan() {
+    var ip = document.getElementById('banIp').value.trim();
+    var minutesRaw = document.getElementById('banMinutes').value.trim();
+    var reason = document.getElementById('banReason').value.trim();
+    if (!ip) return;
+    var ok = await adminSubmitBan(ip, minutesRaw, reason);
+    if (ok) {
       document.getElementById('banIp').value = '';
       document.getElementById('banMinutes').value = '';
       document.getElementById('banReason').value = '';
-      adminLoadBans();
-    } catch (e) {}
+    }
+  }
+
+  async function adminBanFromMessage(ip) {
+    ip = String(ip || '').trim();
+    if (!ip) return;
+    var minutesRaw = document.getElementById('banMinutes').value.trim();
+    var reason = document.getElementById('banReason').value.trim() || 'Banned from direct-message log';
+    var duration = minutesRaw ? ('for ' + minutesRaw + ' minute(s)') : 'permanently';
+    if (!window.confirm('Ban IP ' + ip + ' ' + duration + '?')) return;
+    await adminSubmitBan(ip, minutesRaw, reason);
   }
 
   async function adminUnban(ip) {
@@ -4203,6 +4354,9 @@ const PAGE = `<!doctype html>
   }
   adminToken = storedAdminToken();
   if (adminToken) adminMe();
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape') adminCloseDM();
+  });
   setInterval(refresh, 500);
 </script>`;
 

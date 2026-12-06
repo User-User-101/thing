@@ -51,15 +51,77 @@ const crypto = require('crypto');
 const net = require('net');
 
 const app = express();
-app.set('trust proxy', true); // so req.ip reflects X-Forwarded-For behind a tunnel/proxy
 
 // ======================= ACCESS CONTROL =======================
 
 const PASS_HEADER = 'pass';
 const MAX_PASSWORD_CHARS = 200;
 
+// ---- Client IP detection -------------------------------------------------------------
+// Bans are only as good as the IP we see, so this is deliberately strict:
+//   * One spelling per address: "::ffff:1.2.3.4" == "1.2.3.4", IPv6 is lower-cased/compressed.
+//   * X-Forwarded-For is only believed when the TCP connection comes from a trusted proxy
+//     (the tunnel agent on this computer: cloudflared / ngrok connect from localhost).
+//     Anyone connecting directly cannot fake their IP with a header.
+//   * A client can put anything at the START of X-Forwarded-For (the old code trusted the
+//     first entry, so a banned person could dodge a ban with a fake header). Your proxy adds
+//     the real address at the END, so that is the entry used. Behind more than one proxy,
+//     set PANEL_PROXY_HOPS=2 (etc). Extra trusted proxy addresses: PANEL_TRUSTED_PROXIES=ip,ip
+function normalizeIp(raw) {
+  let ip = String(raw === undefined || raw === null ? '' : raw).trim().toLowerCase();
+  const mapped = ip.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/);
+  if (mapped) ip = mapped[1];
+  if (net.isIPv6(ip)) {
+    try { ip = new URL('http://[' + ip + ']/').hostname.slice(1, -1); } catch (_) { /* keep as typed */ }
+  }
+  return ip;
+}
+
+const isLoopbackIp = (ip) => ip === '::1' || /^127\./.test(ip);
+const PROXY_HOPS = Math.max(1, Number(process.env.PANEL_PROXY_HOPS) || 1);
+const TRUSTED_PROXIES = new Set(String(process.env.PANEL_TRUSTED_PROXIES || '')
+  .split(',').map(normalizeIp).filter((x) => net.isIP(x)));
+const isTrustedProxy = (ip) => isLoopbackIp(ip) || TRUSTED_PROXIES.has(ip);
+
 function clientIp(req) {
-  return String(req.headers['x-forwarded-for'] || req.ip || '?').split(',')[0].trim();
+  const socketIp = normalizeIp(req.socket && req.socket.remoteAddress);
+  if (!socketIp) return '?';
+  if (!isTrustedProxy(socketIp)) return socketIp;        // direct connection: ignore headers
+  const hops = String(req.headers['x-forwarded-for'] || '')
+    .split(',').map((s) => normalizeIp(s)).filter((s) => net.isIP(s));
+  if (!hops.length) return socketIp;
+  return hops[Math.max(0, hops.length - PROXY_HOPS)];
+}
+
+// IP of the request being handled right now. Set only while a handler runs synchronously
+// (see withRequestIp) so activity records made deep inside the OS code (terminal command,
+// AI chat message) are attributed to whoever pressed the key, not to whichever IP happened
+// to touch the panel last (usually the browser page that polls /api/status).
+let currentIp = '';
+function withRequestIp(req, fn) {
+  if (!req) return fn();
+  const previous = currentIp;
+  currentIp = clientIp(req);
+  try { return fn(); } finally { currentIp = previous; }
+}
+
+// Console lines that can be triggered from outside (scanners, error loops) go through this:
+// the first one prints, repeats within the window are only counted, and the count is shown
+// on the next line that does print.
+const logThrottle = new Map();
+function throttledLog(level, key, message, everyMs = 60000) {
+  const now = Date.now();
+  let s = logThrottle.get(key);
+  if (!s) {
+    s = { last: 0, suppressed: 0 };
+    logThrottle.set(key, s);
+    if (logThrottle.size > 500) logThrottle.delete(logThrottle.keys().next().value);
+  }
+  if (now - s.last < everyMs) { s.suppressed++; return; }
+  const extra = s.suppressed ? ' (+' + s.suppressed + ' similar suppressed)' : '';
+  s.last = now;
+  s.suppressed = 0;
+  console[level](message + extra);
 }
 
 // Never let Express, a tunnel or the game cache /out.
@@ -75,13 +137,13 @@ app.use((req, res, next) => {
 app.use((req, res, next) => {
   const ip = clientIp(req);
   const ban = isBanned(ip);
-  if (ban) {
-    return res.status(403).json({
-      error: 'This IP address is banned' + (ban.expiresAt ? ' until ' + new Date(ban.expiresAt).toISOString() : ' (permanent)') + (ban.reason ? ': ' + ban.reason : '.'),
-      banned: true,
-    });
-  }
-  next();
+  if (!ban) return next();
+  noteBlockedRequest(ip, ban, req);   // counted and summarised, never logged once per request
+  res.status(403).json({
+    value: '00000000',                // keeps the game transmitter's response shape valid
+    error: banMessage(ban),
+    banned: true,
+  });
 });
 
 // /out reads the body as raw text whatever the Content-Type is (see readInputBits).
@@ -94,7 +156,7 @@ function givenPassword(req) {
   return raw.trim();
 }
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 // Routine polling endpoints (/out and /api/status) deliberately do not write
 // per-request console lines or activity-feed entries. Enable this only when
@@ -271,6 +333,8 @@ function makeTransmitter(password) {
     lastKeyboardRequest: null,
     lastRaw: '',                     // what the game sent, for diagnostics
     lastAction: '',
+    lastActionText: '',              // same text without the timestamp (used in the activity feed)
+    keyActivity: null,               // the typing burst currently being merged into one activity line
     lastIp: '',                      // most recent IP seen for this panel (admin view)
     keyLog: [],                      // every keypress sent to this panel (admin view)
 
@@ -319,6 +383,11 @@ function getTransmitter(password) {
   return t;
 }
 
+// A panel is normally touched from several IPs at once: the game (display + keyboards) and
+// your browser (page polls /api/status twice a second). The old code logged "IP changed" every
+// time the latest IP flipped, i.e. several times per second. Now every IP a panel has used is
+// remembered (newest last, max MAX_PANEL_IPS) and only a NEW address is logged.
+const MAX_PANEL_IPS = 10;
 function rememberPanelRequest(t, req) {
   if (!t) return;
   const now = Date.now();
@@ -329,16 +398,18 @@ function rememberPanelRequest(t, req) {
   }
   known.lastUsedAt = now;
   known.mode = t.mode;
-  if (req) {
-    const previousIp = known.lastIp || t.lastIp || '';
-    const ip = clientIp(req);
-    if (ip && ip !== '?') {
-      known.lastIp = ip;
-      t.lastIp = ip;
-      if (ip !== previousIp) {
-        recordActivity(t, 'connection', previousIp ? 'Panel connection IP changed' : 'Panel connected', req);
-      }
-    }
+  if (!req) return;
+  const ip = clientIp(req);
+  if (!ip || ip === '?') return;
+  if (!(known.ips instanceof Map)) known.ips = new Map();   // ip -> last seen (ms)
+  const isNew = !known.ips.has(ip);
+  known.ips.delete(ip);
+  known.ips.set(ip, now);
+  while (known.ips.size > MAX_PANEL_IPS) known.ips.delete(known.ips.keys().next().value);
+  known.lastIp = ip;
+  t.lastIp = ip;
+  if (isNew) {
+    recordActivity(t, 'connection', known.ips.size > 1 ? 'Panel used from a new IP address' : 'Panel connected', req);
   }
 }
 
@@ -368,7 +439,10 @@ app.use('/api', (req, res, next) => {
   rememberPanelRequest(req.transmitter, req);
   const isSharedInteraction = req.path === '/shared' || req.path.startsWith('/shared/');
   if (req.method !== 'GET' || isSharedInteraction) {
-    recordActivity(req.transmitter, 'web-control', describeApiActivity(req), req);
+    // Keys typed on the web page are recorded (merged into one line per typing burst) by
+    // logKey() when the key reaches the OS, so they are not also logged here one by one.
+    const webTyping = req.path === '/os/key' && WEB_KEYBOARD_KEYS.has(normalizeKeyboardKey(req.body && req.body.key));
+    if (!webTyping) recordActivity(req.transmitter, 'web-control', describeApiActivity(req), req);
   }
   next();
 });
@@ -558,6 +632,7 @@ function readInputBits(req) {
 
 function noteAction(t, text) {
   const now = Date.now();
+  t.lastActionText = text;
   t.lastAction = new Date(now).toLocaleTimeString() + '.' + String(now % 1000).padStart(3, '0') + ' ' + text;
 }
 
@@ -630,9 +705,9 @@ function outHandler(req, res) {
   const previousAction = t.lastAction;
 
   if (bits !== null) {
-    osButtonHandled = handleControlPins(t, bits);
+    osButtonHandled = withRequestIp(req, () => handleControlPins(t, bits));
     if (t.lastAction && (t.lastAction !== previousAction || osButtonHandled)) {
-      recordActivity(t, 'panel-control', t.lastAction, req);
+      recordActivity(t, 'panel-control', t.lastActionText || t.lastAction, req);
     }
   } else {
     // A poll with no input payload is the transmitter's released/idle state.
@@ -829,7 +904,7 @@ function clearHistory(t) {
 async function runChat(t, message, redo = false, messageIp = '') {
   const myGen = ++t.chatGen;
   t.chatBusy = true;
-  const senderIp = String(messageIp || t.lastIp || '').trim();
+  const senderIp = String(messageIp || currentIp || t.lastIp || '').trim();
   const base = redo ? t.history.slice(0, -2) : t.history; // redo: leave out the old answer
   const baseMeta = redo ? (t.messageMeta || []).slice(0, -2) : (t.messageMeta || []).slice();
   let reply;
@@ -882,6 +957,8 @@ const FS_MAX_DEPTH = 8;
 
 const filesystems = new Map();      // sha256(password) -> root dir node
 let saveTimer = null;
+let saveDue = 0;
+let bansDirty = false;   // blocked-request counters changed since the last save
 
 const isDirNode = (n) => !!n && n.type === 'dir' && !!n.children && typeof n.children === 'object';
 
@@ -894,7 +971,14 @@ function loadStore() {
     const profiles = (data && data.adminProfiles) || {};
     for (const key of Object.keys(profiles)) adminProfiles.set(key, profiles[key]);
     const bans = (data && data.ipBans) || {};
-    for (const key of Object.keys(bans)) ipBans.set(key, bans[key]);
+    const nowMs = Date.now();
+    for (const key of Object.keys(bans)) {
+      const b = bans[key];
+      const ip = normalizeIp(key);
+      if (!b || typeof b !== 'object' || !net.isIP(ip)) continue;   // junk entry
+      if (b.expiresAt && b.expiresAt <= nowMs) continue;            // already over
+      ipBans.set(ip, b);
+    }
     const savedActivity = Array.isArray(data && data.activityLog) ? data.activityLog : [];
     activityLog.push(...savedActivity.filter((x) => x && typeof x === 'object').slice(-MAX_ACTIVITY_LOG));
     if (adminProfiles.size || ipBans.size || activityLog.length) {
@@ -912,6 +996,7 @@ function loadStore() {
 
 function saveNow() {
   if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+  bansDirty = false;
   try {
     const tmp = DATA_FILE + '.tmp';
     nodeFs.writeFileSync(tmp, JSON.stringify({
@@ -927,11 +1012,18 @@ function saveNow() {
   }
 }
 
-function scheduleSave() {
-  if (!saveTimer) saveTimer = setTimeout(saveNow, 400);
+// delay: 400 ms for real data (files, bans, profiles); activity-log entries pass a longer
+// delay so a busy panel does not rewrite the whole data file several times a second.
+// A shorter request always pulls an already waiting longer save forward.
+function scheduleSave(delay = 400) {
+  const due = Date.now() + delay;
+  if (saveTimer && saveDue <= due) return;
+  if (saveTimer) clearTimeout(saveTimer);
+  saveDue = due;
+  saveTimer = setTimeout(saveNow, delay);
 }
 
-process.on('exit', () => { if (saveTimer) saveNow(); });
+process.on('exit', () => { if (saveTimer || bansDirty) saveNow(); });
 process.on('SIGINT', () => process.exit(0));
 process.on('SIGTERM', () => process.exit(0));
 
@@ -1281,7 +1373,8 @@ function panelIdForPassword(password) {
 
 function recordActivity(t, event, detail, req) {
   const password = t && t.password ? t.password : '';
-  const ip = req ? clientIp(req) : (t && t.lastIp ? t.lastIp : '');
+  // Server events (bans, expiries) have no panel and no IP of their own: the target IP is in the text.
+  const ip = req ? clientIp(req) : (t ? (currentIp || t.lastIp || '') : '');
   const panelId = password ? panelIdForPassword(password) : '';
   const item = {
     id: crypto.randomBytes(8).toString('hex'),
@@ -1294,8 +1387,41 @@ function recordActivity(t, event, detail, req) {
   };
   activityLog.push(item);
   if (activityLog.length > MAX_ACTIVITY_LOG) activityLog.splice(0, activityLog.length - MAX_ACTIVITY_LOG);
-  scheduleSave();
+  scheduleSave(5000);
   return item;
+}
+
+// Typing is recorded as ONE line per burst ("Typed in terminal: ls -l ⏎") instead of one line per
+// key. The burst closes on ENTER, when the app/IP changes, or after KEY_COALESCE_MS of silence.
+// (Every single key is still in the per-panel key log: admin -> "View keys".)
+const KEY_COALESCE_MS = 15000;
+const KEY_SYMBOLS = { space: ' ', dot: '.', dash: '-', slash: '/', enter: '\u23CE' };
+function recordKeystroke(t, key, req) {
+  const app = t.mode === 'os' ? (t.os.power ? t.os.app : 'OS off') : 'AI mode';
+  const ip = req ? clientIp(req) : '';
+  const now = Date.now();
+  const sym = Object.prototype.hasOwnProperty.call(KEY_SYMBOLS, key) ? KEY_SYMBOLS[key] : (key.length === 1 ? key : '[' + key + ']');
+  const cur = t.keyActivity;
+  const reusable = !!cur && !cur.closed && cur.app === app && cur.ip === ip && now - cur.lastAt < KEY_COALESCE_MS;
+  if (key === 'backspace') {
+    if (reusable && cur.text.length) {
+      cur.text = cur.text.slice(0, -1);
+      cur.lastAt = now;
+      cur.item.detail = 'Typed in ' + app + ': ' + cur.text;
+      scheduleSave(5000);
+    }
+    return;
+  }
+  if (reusable) {
+    cur.text = (cur.text + sym).slice(-200);
+    cur.lastAt = now;
+    cur.item.detail = 'Typed in ' + app + ': ' + cur.text;
+    if (key === 'enter') cur.closed = true;
+    scheduleSave(5000);
+    return;
+  }
+  const item = recordActivity(t, 'keyboard', 'Typed in ' + app + ': ' + sym, req);
+  t.keyActivity = { item, app, ip, text: sym, lastAt: now, closed: key === 'enter' };
 }
 
 function describeApiActivity(req) {
@@ -1317,10 +1443,10 @@ function describeApiActivity(req) {
   if (path === '/redo') return 'Requested a new AI response';
   if (path === '/memory/clear') return 'Cleared conversation memory';
   if (path === '/cancel') return 'Cancelled queued output';
+  if (path === '/shared' && req.method === 'GET') return 'Searched shared files: ' + clip(req.query && req.query.q, 60);
   if (path === '/shared') return 'Shared file upload: ' + clip(b.name, 40);
   if (path.startsWith('/shared/') && req.method === 'DELETE') return 'Unpublished shared file: ' + clip(path.slice('/shared/'.length), 40);
   if (path.startsWith('/shared/') && req.method === 'GET') return 'Opened shared file: ' + clip(path.slice('/shared/'.length), 40);
-  if (path === '/shared' && req.method === 'GET') return 'Searched shared files: ' + clip(req.query && req.query.q, 60);
   return String(req.method || 'request') + ' ' + path;
 }
 
@@ -1342,18 +1468,72 @@ function pruneAdminTokens() {
   for (const [tok, v] of verifyTokens) if (v.expiresAt <= now) verifyTokens.delete(tok);
 }
 
-// Ban check used by the global middleware near the top of the file. Also prunes
-// expired bans lazily (no separate timer needed).
+// ---- Ban core ----
+// How bans behave:
+//   * A banned IP gets HTTP 403 on every route (page, /api, /out, keyboards, /admin).
+//   * Blocked requests are COUNTED on the ban (see the admin ban list) and summarised in the
+//     console + activity feed at most once per BAN_REPORT_MS per IP, never one line per request.
+//   * Temporary bans lift themselves; the lift is logged once ("ban-expired").
+//   * Ban, unban and expiry are all written to the activity feed, so history stays visible.
+const BAN_REPORT_MS = 10 * 60 * 1000;
+
+function fmtWhen(ms) {
+  const d = new Date(ms);
+  return Number.isFinite(d.getTime()) ? d.toISOString() : 'unknown time';
+}
+
+function banMessage(ban) {
+  return 'This IP address is banned' + (ban.expiresAt ? ' until ' + fmtWhen(ban.expiresAt) : ' (permanent)') + (ban.reason ? ': ' + ban.reason : '.');
+}
+
+// Active ban for an IP, or null. Does not change anything (safe to call while listing).
+function peekBan(ip) {
+  const b = ipBans.get(ip);
+  return b && (!b.expiresAt || b.expiresAt > Date.now()) ? b : null;
+}
+
+function expireBan(ip, b) {
+  ipBans.delete(ip);
+  const detail = 'Ban on ' + ip + ' ended (it blocked ' + (b.blocked || 0) + ' request(s) while active)';
+  console.log('Ban: ' + detail);
+  recordActivity(null, 'ban-expired', detail, null);
+  scheduleSave();
+}
+
+// Ban check used by the global middleware near the top of the file.
 function isBanned(ip) {
   const b = ipBans.get(ip);
   if (!b) return null;
   if (b.expiresAt && b.expiresAt <= Date.now()) {
-    ipBans.delete(ip);
-    scheduleSave();
+    expireBan(ip, b);
     return null;
   }
   return b;
 }
+
+// Called for every request a banned IP makes. Cheap: bump counters, and only now and then
+// write one summary line. (No disk write per request either.)
+function noteBlockedRequest(ip, ban, req) {
+  const now = Date.now();
+  ban.blocked = (ban.blocked || 0) + 1;
+  ban.lastBlockedAt = now;
+  bansDirty = true;                   // saved by the 30 s timer below / on exit, not per request
+  ban.pendingReport = (ban.pendingReport || 0) + 1;
+  if (ban.lastReportAt && now - ban.lastReportAt < BAN_REPORT_MS) return;
+  const detail = 'Blocked ' + ban.pendingReport + ' request(s) from banned IP ' + ip
+    + ' (latest: ' + String(req.method) + ' ' + String(req.path || '').slice(0, 60) + ')';
+  ban.pendingReport = 0;
+  ban.lastReportAt = now;
+  console.log('Ban: ' + detail);
+  recordActivity(null, 'ban-blocked', detail, null);
+}
+
+const banPruneTimer = setInterval(() => {
+  const now = Date.now();
+  for (const [ip, b] of Array.from(ipBans)) if (b.expiresAt && b.expiresAt <= now) expireBan(ip, b);
+  if (bansDirty) scheduleSave(5000);
+}, 30 * 1000);
+if (banPruneTimer.unref) banPruneTimer.unref();
 
 function requireAdmin(req, res) {
   pruneAdminTokens();
@@ -1437,25 +1617,32 @@ app.get('/admin/me', (req, res) => {
 });
 
 // ---- Bans ----
+const MAX_BAN_MINUTES = 60 * 24 * 365 * 5;   // longer than 5 years: leave the box blank (permanent)
+
 app.get('/admin/bans', (req, res) => {
   if (!requireAdmin(req, res)) return;
-  pruneAdminTokens();
   const now = Date.now();
   const list = [];
-  for (const [ip, b] of ipBans) {
-    if (b.expiresAt && b.expiresAt <= now) { ipBans.delete(ip); continue; }
-    list.push({ ip, reason: b.reason, by: b.by, bannedAt: b.bannedAt, expiresAt: b.expiresAt });
+  for (const [ip, b] of Array.from(ipBans)) {
+    if (b.expiresAt && b.expiresAt <= now) { expireBan(ip, b); continue; }
+    list.push({
+      ip, reason: b.reason, by: b.by, bannedAt: b.bannedAt, expiresAt: b.expiresAt,
+      blocked: b.blocked || 0, lastBlockedAt: b.lastBlockedAt || null,
+    });
   }
-  res.json({ ok: true, bans: list.sort((a, c) => c.bannedAt - a.bannedAt) });
+  res.json({ ok: true, now, bans: list.sort((a, c) => c.bannedAt - a.bannedAt) });
 });
 
 app.post('/admin/ban', (req, res) => {
   const session = requireAdmin(req, res);
   if (!session) return;
   const b = req.body || {};
-  const ip = String(b.ip || '').trim();
+  const ip = normalizeIp(b.ip);
   if (!ip) return res.status(400).json({ error: 'Give an ip.' });
   if (net.isIP(ip) === 0) return res.status(400).json({ error: 'That does not look like a valid IPv4 or IPv6 address.' });
+  if (isLoopbackIp(ip)) {
+    return res.status(400).json({ error: 'That is this computer (localhost). Banning it would lock out everyone using the page locally.' });
+  }
   if (ip === clientIp(req)) {
     return res.status(400).json({ error: 'That is your own current IP - refusing, so you cannot lock yourself out by mistake.' });
   }
@@ -1463,17 +1650,38 @@ app.post('/admin/ban', (req, res) => {
   if (minutes !== null && (!Number.isFinite(minutes) || minutes <= 0)) {
     return res.status(400).json({ error: 'minutes must be a positive number, or left blank for a permanent ban.' });
   }
-  const expiresAt = minutes === null ? null : Date.now() + minutes * 60000;
-  ipBans.set(ip, { reason: String(b.reason || '').slice(0, 200), by: session.username, bannedAt: Date.now(), expiresAt });
+  if (minutes !== null && minutes > MAX_BAN_MINUTES) {
+    return res.status(400).json({ error: 'That is longer than 5 years. Leave minutes blank for a permanent ban.' });
+  }
+  const now = Date.now();
+  const expiresAt = minutes === null ? null : now + Math.round(minutes * 60000);
+  const reason = String(b.reason || '').replace(/[\r\n\t]+/g, ' ').trim().slice(0, 200);
+  const previous = ipBans.get(ip);
+  ipBans.set(ip, {
+    reason, by: session.username, bannedAt: now, expiresAt,
+    blocked: previous ? (previous.blocked || 0) : 0,          // keep the running total if re-banned
+    lastBlockedAt: previous ? (previous.lastBlockedAt || 0) : 0,
+    lastReportAt: 0, pendingReport: 0,
+  });
+  const length = expiresAt ? 'until ' + new Date(expiresAt).toLocaleString() : 'permanently';
+  const detail = session.username + (previous ? ' changed the ban on ' : ' banned ') + ip + ' ' + length + (reason ? ' (reason: ' + reason + ')' : '');
+  console.log('Ban: ' + detail);
+  recordActivity(null, 'admin-ban', detail, null);
   scheduleSave();
-  res.json({ ok: true, ip, expiresAt, message: 'Banned ' + ip + (expiresAt ? ' until ' + new Date(expiresAt).toLocaleString() : ' permanently') + '.' });
+  res.json({ ok: true, ip, expiresAt, message: (previous ? 'Updated ban on ' : 'Banned ') + ip + ' ' + length + '.' });
 });
 
 app.post('/admin/unban', (req, res) => {
-  if (!requireAdmin(req, res)) return;
-  const ip = String((req.body && req.body.ip) || '').trim();
-  const existed = ipBans.delete(ip);
-  if (existed) scheduleSave();
+  const session = requireAdmin(req, res);
+  if (!session) return;
+  const ip = normalizeIp(req.body && req.body.ip);
+  const existed = ip ? ipBans.delete(ip) : false;
+  if (existed) {
+    const detail = session.username + ' unbanned ' + ip;
+    console.log('Ban: ' + detail);
+    recordActivity(null, 'admin-unban', detail, null);
+    scheduleSave();
+  }
   res.json({ ok: true, removed: existed });
 });
 
@@ -1493,6 +1701,10 @@ app.get('/admin/transmitters', (req, res) => {
       messages: Math.max(known.messages || 0, t ? t.history.filter((message) => message.role === 'user').length : 0),
       keyPresses: Math.max(known.keyPresses || 0, t ? (t.keyLog || []).length : 0),
       lastIp: (t && t.lastIp) || known.lastIp || null,
+      // every IP this panel was used from (newest first), each flagged if currently banned
+      ips: known.ips instanceof Map
+        ? Array.from(known.ips.entries()).reverse().map(([ip, at]) => ({ ip, lastAt: at, banned: !!peekBan(ip) }))
+        : [],
     });
   }
   res.json({ ok: true, transmitters: list.sort((a, c) => c.lastUsedAt - a.lastUsedAt) });
@@ -1509,6 +1721,7 @@ app.get('/admin/activity', (req, res) => {
   for (const password of knownPanels.keys()) passwordsById.set(panelIdForPassword(password), password);
   const events = activityLog.slice(-limit).reverse().map((item) => ({
     ...item,
+    banned: !!(item.ip && peekBan(item.ip)),
     password: item.panelId ? (passwordsById.get(item.panelId) || '') : '',
     panelLabel: item.panelId ? ('Panel ' + item.panelId.slice(0, 8)) : 'Server/admin',
   }));
@@ -1521,7 +1734,11 @@ app.get('/admin/logs/:password', (req, res) => {
   const t = transmitters.get(req.params.password);
   if (!t) return res.status(404).json({ error: 'No panel is using that password right now.' });
   const meta = Array.isArray(t.messageMeta) ? t.messageMeta : [];
-  const history = t.history.map((message, index) => Object.assign({}, message, meta[index] || { ip: '', at: 0 }));
+  const history = t.history.map((message, index) => {
+    const m = Object.assign({}, message, meta[index] || { ip: '', at: 0 });
+    m.banned = !!(m.ip && peekBan(m.ip));
+    return m;
+  });
   res.json({ ok: true, password: req.params.password, history });
 });
 
@@ -1543,7 +1760,7 @@ function logKey(t, key, req) {
   if (t.keyLog.length > MAX_KEY_LOG) t.keyLog.splice(0, t.keyLog.length - MAX_KEY_LOG);
   const known = knownPanels.get(t.password);
   if (known) known.keyPresses = (known.keyPresses || 0) + 1;
-  recordActivity(t, 'keyboard', 'Key ' + String(key) + ' (' + (t.mode === 'os' ? t.os.app : 'AI mode') + ')', req);
+  recordKeystroke(t, String(key), req);
 }
 
 // ======================= AI CHAT (OS app) =======================
@@ -1551,7 +1768,7 @@ function logKey(t, key, req) {
 // Ask the AI for the OS "ai chat" app. Draws "thinking...", then the reply (or an error
 // message), and never throws. The typed draft is kept until an answer arrives.
 async function runOsChat(t, message, messageIp = '') {
-  const senderIp = String(messageIp || t.lastIp || '').trim();
+  const senderIp = String(messageIp || currentIp || t.lastIp || '').trim();
   recordActivity(t, 'chat-message', 'OS AI chat message: ' + String(message || '').slice(0, 150), null);
   const myGen = ++t.chatGen;
   t.chatBusy = true;
@@ -2977,9 +3194,11 @@ function normalizeKeyboardKey(key) {
 function dispatchKeyboardKey(t, key, req) {
   key = normalizeKeyboardKey(key);
   if (req) logKey(t, key, req);
-  if (key === 'enter') return keyboardEnter(t);
-  if (key === 'backspace') return keyboardBackspace(t);
-  return keyboardChar(t, Object.prototype.hasOwnProperty.call(KEY_CHARS, key) ? KEY_CHARS[key] : key);
+  return withRequestIp(req, () => {
+    if (key === 'enter') return keyboardEnter(t);
+    if (key === 'backspace') return keyboardBackspace(t);
+    return keyboardChar(t, Object.prototype.hasOwnProperty.call(KEY_CHARS, key) ? KEY_CHARS[key] : key);
+  });
 }
 
 loadStore();
@@ -3284,8 +3503,8 @@ app.post('/api/os/key', (req, res) => {
   const key = normalizeKeyboardKey(req.body.key || '');
   if (!OS_PINS.includes(key) && !WEB_KEYBOARD_KEYS.has(key)) return res.status(400).json({ error: 'Unknown key.' });
   if (t.mode !== 'os') return res.status(409).json({ error: 'Switch this transmitter to OS mode first.' });
-  if (WEB_KEYBOARD_KEYS.has(key)) dispatchKeyboardKey(t, key);
-  else osKey(t, key);
+  if (WEB_KEYBOARD_KEYS.has(key)) dispatchKeyboardKey(t, key, req);
+  else withRequestIp(req, () => osKey(t, key));
   res.json({ ok: true, power: t.os.power, screen: t.os.screen });
 });
 
@@ -3393,7 +3612,7 @@ app.get('/api/status', (req, res) => {
 
 function sharedFail(res, e) {
   const status = e instanceof SharedError ? e.status : 500;
-  if (!(e instanceof SharedError)) console.error('Shared files:', e);
+  if (!(e instanceof SharedError)) throttledLog('error', 'shared-error', 'Shared files: ' + ((e && e.stack) || e));
   res.status(status).json({ error: e.message || 'unknown error' });
 }
 
@@ -3475,6 +3694,17 @@ const PAGE = `<!doctype html>
   .activity-meta { color:#9fa8b7; font-size:.78rem; margin-top:.2rem; }
   .activity-row button { margin-top:.35rem; }
   .typebox input { width:100%; box-sizing:border-box; }
+  .adm-toast { position:fixed; top:1rem; right:1rem; z-index:20000; max-width:min(420px, calc(100% - 2rem)); padding:.7rem 1rem; border-radius:10px; font-size:.9rem; box-shadow:0 8px 30px rgba(0,0,0,.5); overflow-wrap:anywhere; }
+  .adm-toast.ok { background:#1f4d2b; border:1px solid #3c8f55; color:#dff7e5; }
+  .adm-toast.bad { background:#5a1f1f; border:1px solid #a53535; color:#ffe3e3; }
+  .tag { display:inline-block; font-size:.7rem; font-weight:700; padding:.05rem .45rem; border-radius:6px; margin-left:.4rem; vertical-align:middle; }
+  .tag.banned { background:#a53535; color:#fff; }
+  .tag.perm { background:#7a2323; color:#ffd0d0; }
+  .tag.temp { background:#6b5a1f; color:#ffe9b0; }
+  .activity-row.ev-ban { border-color:#a53535; background:#2a1717; }
+  .ban-row { border:1px solid #383d47; border-radius:8px; padding:.55rem; margin:.45rem 0; overflow-wrap:anywhere; }
+  .ban-row .ban-ip { font-weight:700; font-size:1.05rem; }
+  .ipline { margin:.25rem 0; }
   #osletters button { min-width:2.1rem; padding:.35rem .4rem; }
 </style>
 <h1>Panel Text</h1>
@@ -3610,7 +3840,7 @@ const PAGE = `<!doctype html>
     <div id="admTransmitters" class="st"></div>
 
     <h2 style="margin-top:1rem">All-panel activity</h2>
-    <small>Live feed of actual panel actions, typed keys, messages, and web/API controls (up to the newest 10,000 events). Routine display polling is excluded. Activity history and IP addresses are saved in the local panel-data file.</small>
+    <small>Live feed of actual panel actions, typed keys, messages, and web/API controls (up to the newest 10,000 events). Routine display polling is excluded. Keys typed in one burst are merged into one line, and requests from banned IPs are summarised (counted), not listed one by one. Red rows are ban events. Activity history and IP addresses are saved in the local panel-data file.</small>
     <button class="gray" onclick="adminLoadActivity()">Refresh all-panel activity</button>
     <div id="admActivity" class="st"><div>(activity will appear here)</div></div>
 
@@ -3621,6 +3851,7 @@ const PAGE = `<!doctype html>
     <div id="admKeyLogs" class="st"></div>
 
     <h2 style="margin-top:1rem">IP bans</h2>
+    <small>A banned IP gets a 403 on every route (page, API, display, keyboards). Temporary bans lift themselves. You can also ban from the panel list, the activity feed or a message: set the minutes / reason boxes first, then click Ban IP. Each ban below shows how many requests it has blocked.</small>
     <div>
       <input id="banIp" type="text" placeholder="IP address" autocomplete="off">
       <input id="banMinutes" type="number" min="1" placeholder="minutes (blank = forever)">
@@ -3631,6 +3862,8 @@ const PAGE = `<!doctype html>
     <div id="admBans" class="st"></div>
   </div>
 </section>
+
+<div id="admToast" class="adm-toast" style="display:none" role="status"></div>
 
 <div id="dmModal" class="dm-overlay" style="display:none" role="dialog" aria-modal="true" aria-labelledby="dmTitle">
   <div class="dm-window">
@@ -3825,19 +4058,90 @@ const PAGE = `<!doctype html>
     adminShowLoggedOut();
   }
 
+  var toastTimer = null;
+  function adminToast(msg, bad) {
+    var el = document.getElementById('admToast');
+    el.textContent = msg;
+    el.className = 'adm-toast ' + (bad ? 'bad' : 'ok');
+    el.style.display = '';
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.style.display = 'none'; }, 5000);
+  }
+
+  function fmtRemaining(ms) {
+    var s = Math.max(0, Math.round(ms / 1000));
+    if (s < 60) return s + ' s';
+    var m = Math.round(s / 60);
+    if (m < 120) return m + ' min';
+    var h = Math.round(m / 60);
+    if (h < 48) return h + ' h';
+    return Math.round(h / 24) + ' days';
+  }
+
+  function isIpText(ip) {
+    ip = String(ip || '');
+    return ip !== '?' && (ip.indexOf('.') >= 0 || ip.indexOf(':') >= 0);
+  }
+
+  function bannedTag() {
+    var tag = document.createElement('span');
+    tag.className = 'tag banned';
+    tag.textContent = 'BANNED';
+    return tag;
+  }
+
+  // One button per IP: Unban if it is banned right now, otherwise Ban IP.
+  function ipActionButton(ip, banned, ctx) {
+    var b = document.createElement('button');
+    b.type = 'button';
+    if (banned) {
+      b.className = 'gray';
+      b.textContent = 'Unban';
+      b.onclick = function () { adminUnban(ip); };
+    } else {
+      b.className = 'dm-ban';
+      b.textContent = 'Ban IP';
+      b.onclick = function () { adminBanWithConfirm(ip, ctx); };
+    }
+    return b;
+  }
+
+  async function adminBanWithConfirm(ip, ctx) {
+    ip = String(ip || '').trim();
+    if (!ip) return;
+    var minutesRaw = document.getElementById('banMinutes').value.trim();
+    var reason = document.getElementById('banReason').value.trim() || ('Banned from ' + (ctx || 'the admin page'));
+    var duration = minutesRaw ? ('for ' + minutesRaw + ' minute(s)') : 'permanently';
+    if (!window.confirm('Ban IP ' + ip + ' ' + duration + '? (Use the minutes box in the IP bans section for a temporary ban.)')) return;
+    await adminSubmitBan(ip, minutesRaw, reason);
+  }
+
   async function adminLoadTransmitters() {
     try {
       var r = await fetch('/admin/transmitters', { headers: adminHeaders() });
       var j = await r.json();
       if (!r.ok) { if (r.status === 401) adminShowLoggedOut(); return; }
       var box = document.getElementById('admTransmitters');
-      box.textContent = '';
+      var frag = document.createDocumentFragment();
       j.transmitters.forEach(function (t) {
         var row = document.createElement('div');
         row.className = 'activity-row';
         var label = document.createElement('div');
-        label.textContent = 'PASSWORD: ' + t.password + '  |  ' + (t.active ? 'active' : 'idle/pruned') + '  |  mode=' + t.mode + '  |  msgs=' + t.messages + '  |  keys=' + t.keyPresses + '  |  last IP=' + (t.lastIp || '?') + '  |  last used ' + new Date(t.lastUsedAt).toLocaleString();
+        label.textContent = 'PASSWORD: ' + t.password + '  |  ' + (t.active ? 'active' : 'idle/pruned') + '  |  mode=' + t.mode + '  |  msgs=' + t.messages + '  |  keys=' + t.keyPresses + '  |  last used ' + new Date(t.lastUsedAt).toLocaleString();
         row.appendChild(label);
+        var head = document.createElement('div');
+        head.className = 'activity-meta';
+        head.textContent = (t.ips && t.ips.length) ? 'IP addresses this panel was used from (newest first):' : 'No IP address recorded yet.';
+        row.appendChild(head);
+        (t.ips || []).forEach(function (x) {
+          var line = document.createElement('div');
+          line.className = 'ipline';
+          line.appendChild(document.createTextNode(x.ip + '  (last seen ' + new Date(x.lastAt).toLocaleTimeString() + ')'));
+          if (x.banned) line.appendChild(bannedTag());
+          line.appendChild(document.createTextNode(' '));
+          if (isIpText(x.ip)) line.appendChild(ipActionButton(x.ip, x.banned, 'the panel list'));
+          row.appendChild(line);
+        });
         var copyPass = document.createElement('button'); copyPass.className = 'gray'; copyPass.textContent = 'Copy password';
         copyPass.onclick = function () {
           if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(t.password).catch(function () {});
@@ -3847,12 +4151,15 @@ const PAGE = `<!doctype html>
         b1.onclick = function () { adminLoadLogs(t.password); };
         var b2 = document.createElement('button'); b2.className = 'gray'; b2.textContent = 'View keys';
         b2.onclick = function () { adminLoadKeyLogs(t.password); };
-        var b3 = document.createElement('button'); b3.className = 'gray'; b3.textContent = 'Ban last IP';
-        b3.onclick = function () { document.getElementById('banIp').value = t.lastIp || ''; };
-        row.appendChild(copyPass); row.appendChild(b1); row.appendChild(b2); row.appendChild(b3);
-        box.appendChild(row);
+        row.appendChild(copyPass); row.appendChild(b1); row.appendChild(b2);
+        frag.appendChild(row);
       });
-      if (!j.transmitters.length) box.textContent = '(no panels have connected yet this run)';
+      if (!j.transmitters.length) {
+        var none = document.createElement('div');
+        none.textContent = '(no panels have connected yet this run)';
+        frag.appendChild(none);
+      }
+      box.replaceChildren(frag);
     } catch (e) {}
   }
 
@@ -3863,45 +4170,34 @@ const PAGE = `<!doctype html>
       var r = await fetch('/admin/activity?limit=500', { headers: adminHeaders() });
       var j = await r.json();
       if (!r.ok) { if (r.status === 401) adminShowLoggedOut(); return; }
-      box.textContent = '';
+      var frag = document.createDocumentFragment();
       (j.events || []).forEach(function (ev) {
         var row = document.createElement('div');
-        row.className = 'activity-row';
+        row.className = 'activity-row' + (/^(admin-ban|admin-unban|ban-)/.test(ev.event) ? ' ev-ban' : '');
         var main = document.createElement('div');
         main.textContent = '[' + new Date(ev.at).toLocaleString() + '] ' + ev.event + ': ' + ev.detail;
         row.appendChild(main);
         var meta = document.createElement('div');
         meta.className = 'activity-meta';
         meta.textContent = (ev.password ? 'PASSWORD: ' + ev.password : ev.panelLabel) + ' | IP: ' + (ev.ip || 'not recorded') + ' | ' + (ev.source || 'panel-input');
+        if (ev.banned) meta.appendChild(bannedTag());
         row.appendChild(meta);
-        if (ev.ip && ev.ip !== '?' && (ev.ip.indexOf('.') >= 0 || ev.ip.indexOf(':') >= 0)) {
-          var ban = document.createElement('button');
-          ban.className = 'dm-ban';
-          ban.type = 'button';
-          ban.textContent = 'Ban this IP';
-          ban.onclick = function () { adminBanFromActivity(ev.ip, ev); };
-          row.appendChild(ban);
-        }
-        box.appendChild(row);
+        if (isIpText(ev.ip)) row.appendChild(ipActionButton(ev.ip, ev.banned, 'the activity feed (' + ev.event + ')'));
+        frag.appendChild(row);
       });
-      if (!j.events || !j.events.length) box.textContent = '(no activity recorded yet)';
+      if (!j.events || !j.events.length) {
+        var none = document.createElement('div');
+        none.textContent = '(no activity recorded yet)';
+        frag.appendChild(none);
+      }
       var count = document.createElement('div');
       count.className = 'activity-meta';
       count.textContent = 'Showing ' + ((j.events || []).length) + ' newest event(s); retained total: ' + (j.total || 0);
-      box.appendChild(count);
+      frag.appendChild(count);
+      box.replaceChildren(frag);
     } catch (e) {
       box.textContent = 'Could not load activity: ' + e.message;
     }
-  }
-
-  function adminBanFromActivity(ip, ev) {
-    ip = String(ip || '').trim();
-    if (!ip) return;
-    var minutesRaw = document.getElementById('banMinutes').value.trim();
-    var reason = document.getElementById('banReason').value.trim() || ('Banned from activity log: ' + String(ev && ev.event || 'panel activity'));
-    var duration = minutesRaw ? ('for ' + minutesRaw + ' minute(s)') : 'permanently';
-    if (!window.confirm('Ban IP ' + ip + ' ' + duration + '?')) return;
-    adminSubmitBan(ip, minutesRaw, reason);
   }
 
   function adminCloseDM() {
@@ -3965,14 +4261,8 @@ const PAGE = `<!doctype html>
           var ip = String(m.ip || '').trim();
           ipLabel.textContent = ip ? 'IP: ' + ip : 'IP: not recorded for this older message';
           meta.appendChild(ipLabel);
-          if (ip && (ip.indexOf('.') >= 0 || ip.indexOf(':') >= 0)) {
-            var ban = document.createElement('button');
-            ban.className = 'dm-ban';
-            ban.type = 'button';
-            ban.textContent = 'Ban IP';
-            ban.onclick = function () { adminBanFromMessage(ip); };
-            meta.appendChild(ban);
-          }
+          if (m.banned) meta.appendChild(bannedTag());
+          if (isIpText(ip)) meta.appendChild(ipActionButton(ip, m.banned, 'the direct-message log'));
         }
         if (meta.childNodes.length) bubble.appendChild(meta);
         box.appendChild(bubble);
@@ -4016,18 +4306,47 @@ const PAGE = `<!doctype html>
     try {
       var r = await fetch('/admin/bans', { headers: adminHeaders() });
       var j = await r.json();
-      if (!r.ok) return;
+      if (!r.ok) { if (r.status === 401) adminShowLoggedOut(); return; }
       var box = document.getElementById('admBans');
-      box.textContent = '';
+      var frag = document.createDocumentFragment();
+      var now = j.now || Date.now();
       j.bans.forEach(function (b) {
         var row = document.createElement('div');
-        row.textContent = b.ip + '  |  ' + (b.expiresAt ? 'until ' + new Date(b.expiresAt).toLocaleString() : 'permanent') + (b.reason ? '  |  ' + b.reason : '') + '  |  by ' + b.by;
-        var unb = document.createElement('button'); unb.className = 'gray'; unb.textContent = 'Unban';
-        unb.onclick = function () { adminUnban(b.ip); };
-        row.appendChild(unb);
-        box.appendChild(row);
+        row.className = 'ban-row';
+        var head = document.createElement('div');
+        var ipEl = document.createElement('span');
+        ipEl.className = 'ban-ip';
+        ipEl.textContent = b.ip;
+        head.appendChild(ipEl);
+        var tag = document.createElement('span');
+        tag.className = 'tag ' + (b.expiresAt ? 'temp' : 'perm');
+        tag.textContent = b.expiresAt ? 'TEMPORARY - ' + fmtRemaining(b.expiresAt - now) + ' left' : 'PERMANENT';
+        head.appendChild(tag);
+        row.appendChild(head);
+
+        var info = document.createElement('div');
+        info.className = 'activity-meta';
+        info.textContent = 'banned ' + new Date(b.bannedAt).toLocaleString() + ' by ' + b.by
+          + (b.expiresAt ? ' | ends ' + new Date(b.expiresAt).toLocaleString() : '')
+          + ' | reason: ' + (b.reason || '(none given)');
+        row.appendChild(info);
+
+        var blocked = document.createElement('div');
+        blocked.className = 'activity-meta';
+        blocked.textContent = b.blocked
+          ? 'blocked ' + b.blocked + ' request(s), most recent ' + new Date(b.lastBlockedAt).toLocaleString()
+          : 'has not tried to connect since the ban';
+        row.appendChild(blocked);
+
+        row.appendChild(ipActionButton(b.ip, true));
+        frag.appendChild(row);
       });
-      if (!j.bans.length) box.textContent = '(no bans)';
+      if (!j.bans.length) {
+        var none = document.createElement('div');
+        none.textContent = '(no active bans)';
+        frag.appendChild(none);
+      }
+      box.replaceChildren(frag);
     } catch (e) {}
   }
 
@@ -4038,12 +4357,14 @@ const PAGE = `<!doctype html>
         body: JSON.stringify({ ip: ip, minutes: minutesRaw ? Number(minutesRaw) : null, reason: reason })
       });
       var j = await r.json();
-      if (!r.ok) { alert(j.error || 'Ban failed.'); return false; }
-      alert(j.message || ('Banned ' + ip + '.'));
-      await adminLoadBans();
+      if (!r.ok) { adminToast(j.error || 'Ban failed.', true); return false; }
+      adminToast(j.message || ('Banned ' + ip + '.'), false);
+      adminLoadBans();
+      adminLoadActivity();
+      adminLoadTransmitters();
       return true;
     } catch (e) {
-      alert('Ban request failed: ' + e.message);
+      adminToast('Ban request failed: ' + e.message, true);
       return false;
     }
   }
@@ -4052,7 +4373,7 @@ const PAGE = `<!doctype html>
     var ip = document.getElementById('banIp').value.trim();
     var minutesRaw = document.getElementById('banMinutes').value.trim();
     var reason = document.getElementById('banReason').value.trim();
-    if (!ip) return;
+    if (!ip) { adminToast('Type an IP address to ban first.', true); return; }
     var ok = await adminSubmitBan(ip, minutesRaw, reason);
     if (ok) {
       document.getElementById('banIp').value = '';
@@ -4061,21 +4382,18 @@ const PAGE = `<!doctype html>
     }
   }
 
-  async function adminBanFromMessage(ip) {
-    ip = String(ip || '').trim();
-    if (!ip) return;
-    var minutesRaw = document.getElementById('banMinutes').value.trim();
-    var reason = document.getElementById('banReason').value.trim() || 'Banned from direct-message log';
-    var duration = minutesRaw ? ('for ' + minutesRaw + ' minute(s)') : 'permanently';
-    if (!window.confirm('Ban IP ' + ip + ' ' + duration + '?')) return;
-    await adminSubmitBan(ip, minutesRaw, reason);
-  }
-
   async function adminUnban(ip) {
     try {
-      await fetch('/admin/unban', { method: 'POST', headers: adminHeaders(), body: JSON.stringify({ ip: ip }) });
+      var r = await fetch('/admin/unban', { method: 'POST', headers: adminHeaders(), body: JSON.stringify({ ip: ip }) });
+      var j = await r.json();
+      if (!r.ok) { adminToast(j.error || 'Unban failed.', true); return; }
+      adminToast(j.removed ? 'Unbanned ' + ip + '.' : ip + ' was not banned any more (already expired?).', !j.removed);
       adminLoadBans();
-    } catch (e) {}
+      adminLoadActivity();
+      adminLoadTransmitters();
+    } catch (e) {
+      adminToast('Unban request failed: ' + e.message, true);
+    }
   }
 
   function renderDict() {
@@ -4568,6 +4886,7 @@ const PAGE = `<!doctype html>
     if (adminToken && area && area.style.display !== 'none') {
       adminLoadActivity();
       adminLoadTransmitters();
+      adminLoadBans();
     }
   }, 5000);
   document.addEventListener('keydown', function (e) {
@@ -4580,7 +4899,8 @@ app.get('/', (_req, res) => res.send(PAGE));
 
 // Explain unknown paths instead of Express's generic HTML "Cannot POST" page.
 app.use((req, res) => {
-  console.warn('[404] ' + req.method + ' ' + req.originalUrl + ' from ' + req.ip);
+  const who = clientIp(req);   // scanners hit hundreds of paths: one line per IP per minute
+  throttledLog('warn', '404:' + who, '[404] ' + req.method + ' ' + String(req.originalUrl).slice(0, 120) + ' from ' + who);
   res.status(404).json({
     error: 'Endpoint not found: ' + req.method + ' ' + req.path,
     displayEndpoint: 'GET or POST /out',
@@ -4600,6 +4920,8 @@ app.listen(PORT, () => {
   console.log('  Headers dictionary:  ' + dictionary);
   console.log('  Use the SAME pass value on the display transmitter and all four keyboard transmitters.');
   console.log('  Different pass values still create separate panels (each with its own saved files).');
+  console.log('  IP bans: ' + ipBans.size + ' active. Banned IPs get 403 everywhere; blocked requests are counted, not logged one by one. Manage them in section 7 of the page.');
+  console.log('  Client IP comes from the connection (and, only from localhost/trusted proxies, the LAST X-Forwarded-For entry). Behind 2 proxies set PANEL_PROXY_HOPS=2.');
   console.log('  Admin activity feed records panel actions, key presses and API controls across all panel passwords.');
   console.log('  Admin panel-password roster is kept in memory for this server run; activity records store only a one-way panel ID.');
   console.log('  The page itself is open. Type the same password into it to control that panel.');

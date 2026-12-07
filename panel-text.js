@@ -132,7 +132,7 @@ app.use((req, res, next) => {
 });
 
 // ---- Ban enforcement ---------------------------------------------------------------------
-// A banned visitor gets NOTHING from this server:
+// A banned visitor gets NOTHING from the website side of this server:
 //   * Browsers (Accept: text/html, or the page paths) get a plain "Access blocked" page with no
 //     scripts, no panel and no links. Everything else (/out, /keys, /api...) gets a small 403 JSON.
 //   * Ban evasion is closed off three ways:
@@ -142,9 +142,10 @@ app.use((req, res, next) => {
 //          while the ban is still active, the new IP is banned too (same expiry, linked to the
 //          original so Unban removes both). Admins with a valid session are exempt.
 //       3. Hammering a banned IP is pointless: after BAN_FLOOD_LIMIT blocked requests inside
-//          BAN_FLOOD_WINDOW_MS the connection is dropped with no reply at all (cheap for the
-//          server, nothing for the spammer to read or probe).
-//   * The ban check runs before body parsing and every route, so nothing is reachable.
+//          BAN_FLOOD_WINDOW_MS every further request gets a tiny plain 403 (no page, no cookie).
+//          It is always a real 403, never a dropped connection, so tunnels never show a 502.
+//   * The ban check runs before body parsing and every website route. Transmitter endpoints
+//     (/out, /keys, /key, /keyboard, /letter) are exempt, so bans never interfere with the game.
 const BAN_COOKIE = 'panel_blocked';
 const BAN_FLOOD_WINDOW_MS = 10 * 1000;
 const BAN_FLOOD_LIMIT = 30;
@@ -203,7 +204,13 @@ function blockedPage(ban) {
     + '</main></body></html>';
 }
 
+// Transmitter endpoints (display + keyboards) are never touched by bans: the game keeps working
+// exactly as before. Bans only apply to the website side (page, /api, /admin, /live ...).
+const TRANSMITTER_PATHS = ['/out', '/keys', '/key', '/keyboard', '/letter'];
+const isTransmitterPath = (path) => TRANSMITTER_PATHS.some((t) => path === t || path.startsWith(t + '/'));
+
 app.use((req, res, next) => {
+  if (isTransmitterPath(req.path)) return next();
   const ip = clientIp(req);
   let ban = isBanned(ip);
 
@@ -230,7 +237,10 @@ app.use((req, res, next) => {
   if (!ban) return next();
 
   noteBlockedRequest(ip, ban, req);   // counted and summarised, never logged once per request
-  if (banFloodTripped(ip)) { req.socket.destroy(); return; }   // spamming: no reply at all
+  if (banFloodTripped(ip)) {            // spamming: skip the page and cookie work, send the cheapest possible 403
+    res.set('Cache-Control', 'no-store');
+    return res.status(403).type('text/plain').send('Blocked');
+  }
 
   const key = findBanKey(ip) || ip;
   const left = ban.expiresAt ? Math.max(60, Math.ceil((ban.expiresAt - Date.now()) / 1000)) : 365 * 24 * 3600;

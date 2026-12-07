@@ -78,20 +78,56 @@ function normalizeIp(raw) {
 }
 
 const isLoopbackIp = (ip) => ip === '::1' || /^127\./.test(ip);
+// Tunnels / Docker / WSL often reach this server from a private address instead of localhost,
+// which made every visitor look like the same (your own) address. Treat those as proxies too.
+const isPrivateIp = (ip) => /^(10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(ip) || /^(fc|fd|fe80)/.test(ip);
 const PROXY_HOPS = Math.max(1, Number(process.env.PANEL_PROXY_HOPS) || 1);
 const TRUSTED_PROXIES = new Set(String(process.env.PANEL_TRUSTED_PROXIES || '')
   .split(',').map(normalizeIp).filter((x) => net.isIP(x)));
-const isTrustedProxy = (ip) => isLoopbackIp(ip) || TRUSTED_PROXIES.has(ip);
+// On Render every request arrives through Render's own proxy (Cloudflare + load balancer), so the
+// forwarded headers are always trusted there (Render sets RENDER=true). Elsewhere you can force this
+// with PANEL_TRUST_PROXY=1 or turn it off with PANEL_TRUST_PROXY=0.
+const ON_RENDER = !!process.env.RENDER;
+const TRUST_ALL_PROXIES = process.env.PANEL_TRUST_PROXY === '1' || (ON_RENDER && process.env.PANEL_TRUST_PROXY !== '0');
+const isTrustedProxy = (ip) => TRUST_ALL_PROXIES || isLoopbackIp(ip) || isPrivateIp(ip) || TRUSTED_PROXIES.has(ip);
+
+// Accept "1.2.3.4", "1.2.3.4:5678", "[::1]:80" and plain IPv6; return '' if it is not an IP.
+function parseHeaderIp(raw) {
+  let v = String(raw || '').trim().replace(/^for=/i, '').replace(/^"|"$/g, '');
+  const br = v.match(/^\[([^\]]+)\](?::\d+)?$/);
+  if (br) v = br[1];
+  else if (/^\d{1,3}(?:\.\d{1,3}){3}:\d+$/.test(v)) v = v.replace(/:\d+$/, '');
+  v = normalizeIp(v);
+  return net.isIP(v) ? v : '';
+}
 
 function clientIp(req) {
   const socketIp = normalizeIp(req.socket && req.socket.remoteAddress);
   if (!socketIp) return '?';
   if (!isTrustedProxy(socketIp)) return socketIp;        // direct connection: ignore headers
+  // Headers set by the tunnel itself (cannot be forged by a visitor through Cloudflare / ngrok).
+  const single = parseHeaderIp(req.headers['cf-connecting-ip'])
+    || parseHeaderIp(req.headers['true-client-ip'])
+    || parseHeaderIp(req.headers['x-real-ip']);
+  if (single) return single;
   const hops = String(req.headers['x-forwarded-for'] || '')
-    .split(',').map((s) => normalizeIp(s)).filter((s) => net.isIP(s));
+    .split(',').map(parseHeaderIp).filter(Boolean);
   if (!hops.length) return socketIp;
   return hops[Math.max(0, hops.length - PROXY_HOPS)];
 }
+
+// One-time diagnostic: shows what the server sees for the first requests so a wrong IP can be traced.
+let ipDebugLeft = 6;
+app.use((req, _res, next) => {
+  if (ipDebugLeft > 0 && req.path !== '/healthz' && process.env.PANEL_IP_DEBUG !== '0') {
+    ipDebugLeft--;
+    const h = req.headers;
+    console.log('[ip-debug] ' + req.method + ' ' + req.path + ' socket=' + (req.socket && req.socket.remoteAddress)
+      + ' cf=' + (h['cf-connecting-ip'] || '-') + ' xff=' + (h['x-forwarded-for'] || '-')
+      + ' real=' + (h['x-real-ip'] || '-') + ' -> using ' + clientIp(req));
+  }
+  next();
+});
 
 // IP of the request being handled right now. Set only while a handler runs synchronously
 // (see withRequestIp) so activity records made deep inside the OS code (terminal command,
@@ -126,6 +162,15 @@ function throttledLog(level, key, message, everyMs = 60000) {
 
 // Never let Express, a tunnel or the game cache /out.
 app.disable('etag');
+
+// Health check for UptimeRobot / Render. Placed before every other middleware on purpose:
+// it creates no panel, writes no log line, is never IP-banned and costs almost nothing.
+// UptimeRobot: monitor type HTTP(s), URL https://YOUR-APP.onrender.com/healthz
+// Render: Settings -> Health Check Path -> /healthz
+app.all('/healthz', (_req, res) => {
+  res.set('Cache-Control', 'no-store');
+  res.status(200).type('text/plain').send('ok');
+});
 app.use((req, res, next) => {
   if (req.path === '/out') res.set('Cache-Control', 'no-store');
   next();
@@ -1060,7 +1105,10 @@ async function runChat(t, message, redo = false, messageIp = '') {
 //   file: { type:'file', content:'text', mtime }
 // Everything is kept in memory and written to DATA_FILE a moment after each change.
 
-const DATA_FILE = process.env.PANEL_DATA || nodePath.join(__dirname, 'panel-data.json');
+// On Render, a persistent disk mounted at /var/data keeps the files across deploys and restarts.
+const RENDER_DISK_DIR = '/var/data';
+const DATA_FILE = process.env.PANEL_DATA
+  || (process.env.RENDER && nodeFs.existsSync(RENDER_DISK_DIR) ? nodePath.join(RENDER_DISK_DIR, 'panel-data.json') : nodePath.join(__dirname, 'panel-data.json'));
 const FS_MAX_FILE_CHARS = 4000;     // per file
 const FS_MAX_TOTAL_CHARS = 200000;  // per panel
 const FS_MAX_NODES = 300;           // files + folders per panel
@@ -5307,6 +5355,10 @@ app.use((req, res) => {
 app.listen(PORT, () => {
   const dictionary = JSON.stringify({ [PASS_HEADER]: '<your-password>' });
   console.log('Panel page: http://localhost:' + PORT + '/');
+  if (ON_RENDER) {
+    console.log('Running on Render: forwarded IP headers trusted, health check at /healthz (use it for UptimeRobot).');
+    if (!process.env.PANEL_DATA && DATA_FILE.indexOf(RENDER_DISK_DIR) !== 0) console.log('  WARNING: no persistent disk at ' + RENDER_DISK_DIR + ' - saved files are lost on every deploy/restart.');
+  }
   console.log('Default display transmitter: /out (GET or POST; the only endpoint that returns display frames).');
   console.log('Auxiliary keyboard transmitters: /keys/1 through /keys/4 (POST recommended; GET also accepted; no display output).');
   console.log('Individual-key aliases: /key/a ... /key/z, /key/enter, /key/space, /key/backspace, /key/dot, /key/dash, /key/slash.');

@@ -762,7 +762,7 @@ function redoResponse(t) {
   if (t.chatBusy) return noteAction(t, 'REDO ignored (still working)');
   t.queue = []; // stop drawing the old answer right away
   noteAction(t, 'REDO');
-  runChat(t, t.lastUserMessage, true, t.lastUserIp || t.lastIp).catch((e) => {
+  runChat(t, t.lastUserMessage, true, t.lastUserIp || currentIp).catch((e) => {
     noteAction(t, 'REDO failed: ' + e.message);
     console.error('Redo failed:', e.message);
   });
@@ -1015,7 +1015,7 @@ function clearHistory(t) {
 async function runChat(t, message, redo = false, messageIp = '') {
   const myGen = ++t.chatGen;
   t.chatBusy = true;
-  const senderIp = String(messageIp || currentIp || t.lastIp || '').trim();
+  const senderIp = String(messageIp || currentIp || '').trim();
   const base = redo ? t.history.slice(0, -2) : t.history; // redo: leave out the old answer
   const baseMeta = redo ? (t.messageMeta || []).slice(0, -2) : (t.messageMeta || []).slice();
   let reply;
@@ -1516,7 +1516,7 @@ function journalAdd(t, event, detail, ip, source) {
 function recordActivity(t, event, detail, req, fullText) {
   const password = t && t.password ? t.password : '';
   // Server events (bans, expiries) have no panel and no IP of their own: the target IP is in the text.
-  const ip = req ? clientIp(req) : (t ? (currentIp || t.lastIp || '') : '');
+  const ip = req ? clientIp(req) : (currentIp || '');
   const panelId = password ? panelIdForPassword(password) : '';
   const item = {
     id: crypto.randomBytes(8).toString('hex'),
@@ -1953,7 +1953,7 @@ function logKey(t, key, req) {
 // Ask the AI for the OS "ai chat" app. Draws "thinking...", then the reply (or an error
 // message), and never throws. The typed draft is kept until an answer arrives.
 async function runOsChat(t, message, messageIp = '') {
-  const senderIp = String(messageIp || currentIp || t.lastIp || '').trim();
+  const senderIp = String(messageIp || currentIp || '').trim();
   recordActivity(t, 'chat-message', 'OS AI chat message: ' + String(message || '').slice(0, 150), null, 'OS AI chat message: ' + String(message || ''));
   const myGen = ++t.chatGen;
   t.chatBusy = true;

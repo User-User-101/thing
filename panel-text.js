@@ -131,14 +131,114 @@ app.use((req, res, next) => {
   next();
 });
 
-// Block banned IPs before anything else runs (routes, body parsing, /out, /api, /admin...).
-// ipBans / isBanned are defined later (ADMIN section) but this only runs once requests
-// arrive, by which time the whole module has finished loading.
+// ---- Ban enforcement ---------------------------------------------------------------------
+// A banned visitor gets NOTHING from this server:
+//   * Browsers (Accept: text/html, or the page paths) get a plain "Access blocked" page with no
+//     scripts, no panel and no links. Everything else (/out, /keys, /api...) gets a small 403 JSON.
+//   * Ban evasion is closed off three ways:
+//       1. IPv6 bans cover the whole /64 (a home connection hands out billions of addresses in
+//          its /64, so switching address inside it no longer helps).
+//       2. The block page plants a signed cookie. If that same browser shows up from a NEW IP
+//          while the ban is still active, the new IP is banned too (same expiry, linked to the
+//          original so Unban removes both). Admins with a valid session are exempt.
+//       3. Hammering a banned IP is pointless: after BAN_FLOOD_LIMIT blocked requests inside
+//          BAN_FLOOD_WINDOW_MS the connection is dropped with no reply at all (cheap for the
+//          server, nothing for the spammer to read or probe).
+//   * The ban check runs before body parsing and every route, so nothing is reachable.
+const BAN_COOKIE = 'panel_blocked';
+const BAN_FLOOD_WINDOW_MS = 10 * 1000;
+const BAN_FLOOD_LIMIT = 30;
+let BAN_SECRET = process.env.PANEL_BAN_SECRET || crypto.randomBytes(32).toString('hex');   // saved in the data file
+const banFlood = new Map();
+
+function banFloodTripped(ip) {
+  const now = Date.now();
+  let f = banFlood.get(ip);
+  if (!f || now - f.start > BAN_FLOOD_WINDOW_MS) {
+    f = { start: now, count: 0 };
+    banFlood.set(ip, f);
+    if (banFlood.size > 2000) banFlood.delete(banFlood.keys().next().value);
+  }
+  f.count++;
+  return f.count > BAN_FLOOD_LIMIT;
+}
+
+const banSig = (body) => crypto.createHmac('sha256', BAN_SECRET).update(body).digest('base64url');
+function banToken(key) {
+  const body = Buffer.from(JSON.stringify({ k: key })).toString('base64url');
+  return body + '.' + banSig(body);
+}
+function readBanToken(req) {
+  const m = String(req.headers.cookie || '').match(new RegExp('(?:^|;\\s*)' + BAN_COOKIE + '=([^;]+)'));
+  if (!m) return null;
+  const parts = m[1].split('.');
+  if (parts.length !== 2) return null;
+  const a = Buffer.from(parts[1]), b = Buffer.from(banSig(parts[0]));
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;   // forged or edited cookie
+  try {
+    const k = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8')).k;
+    return typeof k === 'string' ? k : null;
+  } catch (_) { return null; }
+}
+function banCookie(req, value, maxAgeSec) {
+  const https = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https';
+  return BAN_COOKIE + '=' + value + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=' + maxAgeSec + (https ? '; Secure' : '');
+}
+function hasAdminSession(req) {
+  const t = String(req.headers['x-admin-token'] || '').trim();
+  const s = t && adminTokens.get(t);
+  return !!(s && s.expiresAt > Date.now());
+}
+const escHtml = (x) => String(x).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+function blockedPage(ban) {
+  return '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+    + '<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex">'
+    + '<title>Access blocked</title><style>'
+    + 'html,body{height:100%;margin:0}body{display:flex;align-items:center;justify-content:center;background:#14161b;color:#e8e8ea;font-family:system-ui,Segoe UI,Arial,sans-serif;text-align:center}'
+    + 'main{max-width:30rem;padding:2rem}h1{font-size:1.6rem;margin:0 0 .8rem;color:#ff6b6b}p{line-height:1.5;color:#b9bcc4;margin:.4rem 0}'
+    + '</style></head><body><main><h1>Access blocked</h1>'
+    + '<p>' + escHtml(banMessage(ban)) + '</p>'
+    + '<p>This block applies to the whole site. Reloading, retrying or changing network will not lift it.</p>'
+    + '</main></body></html>';
+}
+
 app.use((req, res, next) => {
   const ip = clientIp(req);
-  const ban = isBanned(ip);
+  let ban = isBanned(ip);
+
+  // Same browser, new IP, ban still running -> extend the ban to the new IP.
+  const tokenKey = readBanToken(req);
+  if (!ban && tokenKey && !isLoopbackIp(ip) && !hasAdminSession(req)) {
+    const origKey = findBanKey(tokenKey);
+    const orig = origKey && peekBan(origKey);
+    if (orig) {
+      ban = {
+        reason: ('Ban evasion (same browser as ' + origKey + ')' + (orig.reason ? ': ' + orig.reason : '')).slice(0, 200),
+        by: 'auto', bannedAt: Date.now(), expiresAt: orig.expiresAt, linkedTo: origKey,
+        blocked: 0, lastBlockedAt: 0, lastReportAt: 0, pendingReport: 0,
+      };
+      ipBans.set(ip, ban);
+      const detail = 'Ban evasion: ' + ip + ' used the same browser as banned ' + origKey + ' - banned too';
+      console.log('Ban: ' + detail);
+      recordActivity(null, 'ban-evasion', detail, null);
+      scheduleSave();
+    } else {
+      res.append('Set-Cookie', banCookie(req, '', 0));   // that ban is over: drop the cookie
+    }
+  }
   if (!ban) return next();
+
   noteBlockedRequest(ip, ban, req);   // counted and summarised, never logged once per request
+  if (banFloodTripped(ip)) { req.socket.destroy(); return; }   // spamming: no reply at all
+
+  const key = findBanKey(ip) || ip;
+  const left = ban.expiresAt ? Math.max(60, Math.ceil((ban.expiresAt - Date.now()) / 1000)) : 365 * 24 * 3600;
+  res.set('Cache-Control', 'no-store');
+  res.append('Set-Cookie', banCookie(req, banToken(key), left));
+  if (ban.expiresAt) res.set('Retry-After', String(left));
+  const wantsPage = /text\/html/.test(String(req.headers.accept || '')) || ['/', '/live', '/admin'].includes(req.path);
+  if (wantsPage) return res.status(403).type('html').send(blockedPage(ban));
   res.status(403).json({
     value: '00000000',                // keeps the game transmitter's response shape valid
     error: banMessage(ban),
@@ -971,6 +1071,7 @@ function loadStore() {
     console.log('Filesystem: loaded ' + filesystems.size + ' saved panel(s) from ' + DATA_FILE);
     const profiles = (data && data.adminProfiles) || {};
     for (const key of Object.keys(profiles)) adminProfiles.set(key, profiles[key]);
+    if (!process.env.PANEL_BAN_SECRET && data && typeof data.banSecret === 'string' && data.banSecret.length >= 32) BAN_SECRET = data.banSecret;
     const bans = (data && data.ipBans) || {};
     const nowMs = Date.now();
     for (const key of Object.keys(bans)) {
@@ -1005,6 +1106,7 @@ function saveNow() {
       filesystems: Object.fromEntries(filesystems),
       adminProfiles: Object.fromEntries(adminProfiles),
       ipBans: Object.fromEntries(ipBans),
+      banSecret: BAN_SECRET,
       activityLog: activityLog.slice(-MAX_ACTIVITY_LOG),
     }));
     nodeFs.renameSync(tmp, DATA_FILE);
@@ -1517,9 +1619,29 @@ function banMessage(ban) {
   return 'This IP address is banned' + (ban.expiresAt ? ' until ' + fmtWhen(ban.expiresAt) : ' (permanent)') + (ban.reason ? ': ' + ban.reason : '.');
 }
 
+// First 4 groups of an IPv6 address (its /64), or null for IPv4 / odd forms.
+function v6Prefix64(ip) {
+  if (!net.isIPv6(ip) || ip.indexOf('.') >= 0) return null;
+  const halves = ip.split('::');
+  const head = halves[0] ? halves[0].split(':') : [];
+  const tail = halves.length > 1 && halves[1] ? halves[1].split(':') : [];
+  const groups = halves.length > 1 ? head.concat(Array(Math.max(0, 8 - head.length - tail.length)).fill('0'), tail) : head;
+  return groups.slice(0, 4).map((g) => g.padStart(4, '0')).join(':');
+}
+
+// Key of the ban that covers this IP: an exact match, or (IPv6) a ban on anything in its /64.
+function findBanKey(ip) {
+  if (ipBans.has(ip)) return ip;
+  const p = v6Prefix64(ip);
+  if (!p) return null;
+  for (const k of ipBans.keys()) if (v6Prefix64(k) === p) return k;
+  return null;
+}
+
 // Active ban for an IP, or null. Does not change anything (safe to call while listing).
 function peekBan(ip) {
-  const b = ipBans.get(ip);
+  const k = findBanKey(ip);
+  const b = k && ipBans.get(k);
   return b && (!b.expiresAt || b.expiresAt > Date.now()) ? b : null;
 }
 
@@ -1533,10 +1655,11 @@ function expireBan(ip, b) {
 
 // Ban check used by the global middleware near the top of the file.
 function isBanned(ip) {
-  const b = ipBans.get(ip);
+  const k = findBanKey(ip);
+  const b = k && ipBans.get(k);
   if (!b) return null;
   if (b.expiresAt && b.expiresAt <= Date.now()) {
-    expireBan(ip, b);
+    expireBan(k, b);
     return null;
   }
   return b;
@@ -1674,7 +1797,8 @@ app.post('/admin/ban', (req, res) => {
   if (isLoopbackIp(ip)) {
     return res.status(400).json({ error: 'That is this computer (localhost). Banning it would lock out everyone using the page locally.' });
   }
-  if (ip === clientIp(req)) {
+  const mine = clientIp(req);
+  if (ip === mine || (v6Prefix64(ip) && v6Prefix64(ip) === v6Prefix64(mine))) {
     return res.status(400).json({ error: 'That is your own current IP - refusing, so you cannot lock yourself out by mistake.' });
   }
   const minutes = b.minutes === undefined || b.minutes === null || b.minutes === '' ? null : Number(b.minutes);
@@ -1706,8 +1830,10 @@ app.post('/admin/unban', (req, res) => {
   const session = requireAdmin(req, res);
   if (!session) return;
   const ip = normalizeIp(req.body && req.body.ip);
-  const existed = ip ? ipBans.delete(ip) : false;
+  const key = ip ? findBanKey(ip) : null;
+  const existed = key ? ipBans.delete(key) : false;
   if (existed) {
+    for (const [k, v] of Array.from(ipBans)) if (v && v.linkedTo === key) ipBans.delete(k);   // evasion bans made from this one
     const detail = session.username + ' unbanned ' + ip;
     console.log('Ban: ' + detail);
     recordActivity(null, 'admin-unban', detail, null);

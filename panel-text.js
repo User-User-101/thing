@@ -442,7 +442,8 @@ app.use('/api', (req, res, next) => {
     // Keys typed on the web page are recorded (merged into one line per typing burst) by
     // logKey() when the key reaches the OS, so they are not also logged here one by one.
     const webTyping = req.path === '/os/key' && WEB_KEYBOARD_KEYS.has(normalizeKeyboardKey(req.body && req.body.key));
-    if (!webTyping) recordActivity(req.transmitter, 'web-control', describeApiActivity(req), req);
+    const fullText = req.path === '/chat' ? 'Chat message: ' + String((req.body && req.body.message) || '') : undefined;
+    if (!webTyping) recordActivity(req.transmitter, 'web-control', describeApiActivity(req), req, fullText);
   }
   next();
 });
@@ -1371,7 +1372,36 @@ function panelIdForPassword(password) {
   return crypto.createHash('sha256').update('panel-activity:' + String(password || '')).digest('hex').slice(0, 16);
 }
 
-function recordActivity(t, event, detail, req) {
+// ---- Live interaction journal ----
+// The unabridged feed behind the /live page: EVERY interaction as its own row, in order, with
+// the full text (nothing merged, nothing clipped to a summary). Memory only (newest
+// MAX_JOURNAL kept, cleared on restart); the saved all-panel activity log is unchanged.
+// Not recorded: routine display polling, and requests from banned IPs (those are counted).
+const MAX_JOURNAL = 5000;
+const interactionJournal = [];
+let journalSeq = 0;
+function journalKind(event, source) {
+  if (event === 'chat-message' || event === 'terminal-command' || source === 'POST /chat') return 'message';
+  if (event === 'key') return 'key';
+  if (/^(admin-|ban-)/.test(event) || event === 'connection') return 'system';
+  return 'control';
+}
+function journalAdd(t, event, detail, ip, source) {
+  interactionJournal.push({
+    seq: ++journalSeq,
+    at: Date.now(),
+    password: t && t.password ? t.password : '',
+    ip: String(ip || '').slice(0, 80),
+    event: String(event).slice(0, 48),
+    kind: journalKind(event, source),
+    detail: String(detail === undefined || detail === null ? '' : detail).replace(/[\r\n\t]+/g, ' ').slice(0, 4000),
+    source: String(source || '').slice(0, 120),
+  });
+  if (interactionJournal.length > MAX_JOURNAL) interactionJournal.splice(0, interactionJournal.length - MAX_JOURNAL);
+}
+
+// fullText (optional): the complete text for the live journal when `detail` is a clipped summary.
+function recordActivity(t, event, detail, req, fullText) {
   const password = t && t.password ? t.password : '';
   // Server events (bans, expiries) have no panel and no IP of their own: the target IP is in the text.
   const ip = req ? clientIp(req) : (t ? (currentIp || t.lastIp || '') : '');
@@ -1385,6 +1415,7 @@ function recordActivity(t, event, detail, req) {
     detail: String(detail || '').replace(/[\r\n\t]+/g, ' ').slice(0, 240),
     source: req ? (String(req.method || '') + ' ' + String(req.path || '')).slice(0, 120) : 'panel-input',
   };
+  if (item.event !== 'keyboard') journalAdd(t, item.event, fullText !== undefined ? fullText : detail, item.ip, item.source);  // typed keys are journalled one by one in logKey
   activityLog.push(item);
   if (activityLog.length > MAX_ACTIVITY_LOG) activityLog.splice(0, activityLog.length - MAX_ACTIVITY_LOG);
   scheduleSave(5000);
@@ -1728,6 +1759,23 @@ app.get('/admin/activity', (req, res) => {
   res.json({ ok: true, total: activityLog.length, events });
 });
 
+// ---- Live journal feed (used by the /live page). since=<seq> returns only newer rows. ----
+app.get('/admin/live', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const since = Number(req.query.since) || 0;
+  const rawLimit = Number(req.query.limit || 500);
+  const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(MAX_JOURNAL, Math.floor(rawLimit))) : 500;
+  let events = since ? interactionJournal.filter((e) => e.seq > since) : interactionJournal.slice(-limit);
+  if (events.length > limit) events = events.slice(-limit);
+  res.json({
+    ok: true,
+    latest: journalSeq,
+    kept: interactionJournal.length,
+    events,
+    bannedIps: Array.from(ipBans.keys()).filter((ip) => peekBan(ip)),
+  });
+});
+
 // ---- Message logs (AI-mode chat history) for one panel/password ----
 app.get('/admin/logs/:password', (req, res) => {
   if (!requireAdmin(req, res)) return;
@@ -1761,6 +1809,7 @@ function logKey(t, key, req) {
   const known = knownPanels.get(t.password);
   if (known) known.keyPresses = (known.keyPresses || 0) + 1;
   recordKeystroke(t, String(key), req);
+  journalAdd(t, 'key', String(key) + '  (' + (t.mode === 'os' ? (t.os.power ? t.os.app : 'OS off') : 'AI mode') + ')', ip, req.method + ' ' + req.path);
 }
 
 // ======================= AI CHAT (OS app) =======================
@@ -1769,7 +1818,7 @@ function logKey(t, key, req) {
 // message), and never throws. The typed draft is kept until an answer arrives.
 async function runOsChat(t, message, messageIp = '') {
   const senderIp = String(messageIp || currentIp || t.lastIp || '').trim();
-  recordActivity(t, 'chat-message', 'OS AI chat message: ' + String(message || '').slice(0, 150), null);
+  recordActivity(t, 'chat-message', 'OS AI chat message: ' + String(message || '').slice(0, 150), null, 'OS AI chat message: ' + String(message || ''));
   const myGen = ++t.chatGen;
   t.chatBusy = true;
   t.os.ai.shown = false;
@@ -3129,7 +3178,7 @@ function keyboardEnter(t) {
   }
 
   if (os.app === 'term') {
-    recordActivity(t, 'terminal-command', 'Ran terminal command: ' + String(os.term.buf || '').slice(0, 150), null);
+    recordActivity(t, 'terminal-command', 'Ran terminal command: ' + String(os.term.buf || '').slice(0, 150), null, 'Ran terminal command: ' + String(os.term.buf || ''));
     runCommand(t);
     if (t.os.power) redrawOS(t); // 'off' must leave the clear frame intact
     noteAction(t, 'keyboard ENTER ran terminal command');
@@ -3838,6 +3887,10 @@ const PAGE = `<!doctype html>
     <small>Every distinct panel password seen since this server started is listed below, including panels whose live state has gone idle. Passwords are held in server memory for this roster; they are not written into the activity log or saved to disk.</small>
     <button class="gray" onclick="adminLoadTransmitters()">Refresh panel list</button>
     <div id="admTransmitters" class="st"></div>
+
+    <h2 style="margin-top:1rem">Live interaction panel</h2>
+    <small>Opens a separate full-screen page that lists every single message, command, key press and control action as its own row, live, with filters, search, export and Ban buttons.</small>
+    <button onclick="window.open('/live', '_blank')">Open live interaction panel</button>
 
     <h2 style="margin-top:1rem">All-panel activity</h2>
     <small>Live feed of actual panel actions, typed keys, messages, and web/API controls (up to the newest 10,000 events). Routine display polling is excluded. Keys typed in one burst are merged into one line, and requests from banned IPs are summarised (counted), not listed one by one. Red rows are ban events. Activity history and IP addresses are saved in the local panel-data file.</small>
@@ -4896,6 +4949,212 @@ const PAGE = `<!doctype html>
 </script>`;
 
 app.get('/', (_req, res) => res.send(PAGE));
+
+// Live interaction panel: no data in this HTML itself, everything comes from /admin/live
+// after an admin login (it reuses the admin session of the main page when opened from it).
+const LIVE_PAGE = `<!doctype html>
+<html><head><meta charset="utf-8"><title>Live interactions</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { height:100%; margin:0; }
+  body { background:#14161a; color:#e6e6e6; font:14px system-ui, sans-serif; display:flex; flex-direction:column; }
+  button, input, select { font:inherit; background:#232730; color:#e6e6e6; border:1px solid #3a404c; border-radius:6px; padding:.3rem .6rem; }
+  button { cursor:pointer; } button:hover { background:#2d3340; }
+  button.danger { background:#6a2323; border-color:#a53535; }
+  .bar { padding:.6rem .8rem; background:#1b1e24; border-bottom:1px solid #2c313b; display:flex; flex-wrap:wrap; gap:.5rem .8rem; align-items:center; }
+  .bar label { display:inline-flex; gap:.25rem; align-items:center; white-space:nowrap; }
+  #status { margin-left:auto; font-weight:700; }
+  #status.live { color:#5ad17f; } #status.paused { color:#f0b34a; }
+  #log { flex:1; overflow:auto; font:13px ui-monospace, Menlo, Consolas, monospace; padding:.3rem 0; }
+  .row { display:flex; gap:.7rem; align-items:flex-start; padding:.22rem .8rem; border-bottom:1px solid #20242b; }
+  .row:hover { background:#1c2027; }
+  .row .t { color:#8b93a1; flex:0 0 7.5em; }
+  .row .pw { color:#7fb2ff; flex:0 0 9em; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .row .ip { color:#b3b9c4; flex:0 0 11em; overflow-wrap:anywhere; }
+  .row .ev { flex:0 0 8.5em; font-weight:700; }
+  .row .dt { flex:1; white-space:pre-wrap; overflow-wrap:anywhere; }
+  .row .act { flex:0 0 auto; }
+  .row .act button { padding:.05rem .4rem; font-size:.75rem; }
+  .row.k-message { background:#17261d; } .row.k-message .ev { color:#5ad17f; } .row.k-message .dt { color:#eafff0; font-weight:600; }
+  .row.k-key .ev { color:#9aa3b2; } .row.k-key .dt { color:#cfd5df; }
+  .row.k-control .ev { color:#f0b34a; }
+  .row.k-system .ev { color:#7fb2ff; }
+  .row.ev-ban { background:#2a1717; } .row.ev-ban .ev { color:#ff7b7b; }
+  .tag { background:#a53535; color:#fff; font-size:.65rem; font-weight:700; padding:.05rem .35rem; border-radius:5px; margin-left:.3rem; }
+  #login { margin:3rem auto; max-width:340px; display:flex; flex-direction:column; gap:.6rem; }
+  #toast { position:fixed; top:.8rem; right:.8rem; padding:.6rem .9rem; border-radius:8px; display:none; z-index:10; max-width:380px; }
+  #toast.ok { background:#1f4d2b; border:1px solid #3c8f55; } #toast.bad { background:#5a1f1f; border:1px solid #a53535; }
+</style></head><body>
+<div id="login" style="display:none">
+  <h2>Live interactions - admin login</h2>
+  <input id="u" placeholder="Admin username" autocomplete="username">
+  <input id="p" type="password" placeholder="Password" autocomplete="current-password">
+  <button onclick="doLogin()">Log in</button>
+  <div id="loginMsg"></div>
+</div>
+<div id="app" style="display:none; flex:1; flex-direction:column; min-height:0">
+  <div class="bar">
+    <strong>Live interactions</strong>
+    <input id="q" placeholder="Search text / IP / panel..." size="24" oninput="render()">
+    <select id="panel" onchange="render()"><option value="">All panels</option></select>
+    <label><input type="checkbox" id="kMessage" checked onchange="render()"> Messages</label>
+    <label><input type="checkbox" id="kKey" checked onchange="render()"> Keys</label>
+    <label><input type="checkbox" id="kControl" checked onchange="render()"> Controls</label>
+    <label><input type="checkbox" id="kSystem" checked onchange="render()"> Connections/bans</label>
+    <label><input type="checkbox" id="auto" checked> Auto-scroll</label>
+    <button id="pauseBtn" onclick="togglePause()">Pause</button>
+    <button onclick="clearView()">Clear view</button>
+    <button onclick="exportTxt()">Export .txt</button>
+    <label>Ban minutes <input id="banMin" size="4" placeholder="blank = forever"></label>
+    <label>Reason <input id="banWhy" size="14"></label>
+    <span id="status" class="live">LIVE</span>
+  </div>
+  <div id="log"></div>
+</div>
+<div id="toast"></div>
+<script>
+  var token = '';
+  try { token = sessionStorage.getItem('adminToken') || ''; } catch (e) {}
+  var all = [], lastSeq = 0, paused = false, banned = {}, MAXROWS = 5000, panels = {}, timer = null;
+  function el(id) { return document.getElementById(id); }
+  function hdr() { return { 'Content-Type': 'application/json', 'x-admin-token': token }; }
+  function toast(msg, bad) {
+    var t = el('toast'); t.textContent = msg; t.className = bad ? 'bad' : 'ok'; t.style.display = 'block';
+    clearTimeout(toast.h); toast.h = setTimeout(function () { t.style.display = 'none'; }, 5000);
+  }
+  function showLogin(msg) {
+    clearInterval(timer); timer = null;
+    el('app').style.display = 'none'; el('login').style.display = 'flex'; el('loginMsg').textContent = msg || '';
+  }
+  async function doLogin() {
+    try {
+      var r = await fetch('/admin/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: el('u').value.trim(), password: el('p').value }) });
+      var j = await r.json();
+      if (!r.ok) { el('loginMsg').textContent = j.error || 'Login failed.'; return; }
+      token = j.token;
+      try { sessionStorage.setItem('adminToken', token); } catch (e) {}
+      start();
+    } catch (e) { el('loginMsg').textContent = 'Could not reach the server: ' + e.message; }
+  }
+  function start() {
+    el('login').style.display = 'none'; el('app').style.display = 'flex';
+    all = []; lastSeq = 0; panels = {}; el('log').textContent = '';
+    poll(); clearInterval(timer); timer = setInterval(poll, 1000);
+  }
+  function ts(at) {
+    var d = new Date(at);
+    return d.toLocaleTimeString() + '.' + String(d.getMilliseconds()).padStart(3, '0');
+  }
+  function kindOn(k) {
+    return el(k === 'message' ? 'kMessage' : k === 'key' ? 'kKey' : k === 'system' ? 'kSystem' : 'kControl').checked;
+  }
+  function matches(ev) {
+    if (!kindOn(ev.kind)) return false;
+    var pn = el('panel').value;
+    if (pn && ev.password !== pn) return false;
+    var q = el('q').value.trim().toLowerCase();
+    if (!q) return true;
+    return (ev.detail + ' ' + ev.ip + ' ' + ev.password + ' ' + ev.event).toLowerCase().indexOf(q) >= 0;
+  }
+  function tagBanned() { var s = document.createElement('span'); s.className = 'tag'; s.textContent = 'BANNED'; return s; }
+  function rowFor(ev) {
+    var row = document.createElement('div');
+    row.className = 'row k-' + ev.kind + (/^(admin-ban|admin-unban|ban-)/.test(ev.event) ? ' ev-ban' : '');
+    function cell(cls, text, title) { var c = document.createElement('span'); c.className = cls; c.textContent = text; if (title) c.title = title; row.appendChild(c); return c; }
+    cell('t', ts(ev.at), new Date(ev.at).toISOString());
+    cell('pw', ev.password || 'server', ev.password || 'server / admin event');
+    var ipc = cell('ip', ev.ip || '-');
+    if (ev.ip && banned[ev.ip]) ipc.appendChild(tagBanned());
+    cell('ev', ev.event);
+    cell('dt', ev.detail);
+    var act = document.createElement('span'); act.className = 'act';
+    if (ev.ip && ev.ip !== '?' && (ev.ip.indexOf('.') >= 0 || ev.ip.indexOf(':') >= 0)) {
+      var b = document.createElement('button');
+      if (banned[ev.ip]) { b.textContent = 'Unban'; b.onclick = function () { unban(ev.ip); }; }
+      else { b.className = 'danger'; b.textContent = 'Ban IP'; b.onclick = function () { ban(ev.ip); }; }
+      act.appendChild(b);
+    }
+    row.appendChild(act);
+    return row;
+  }
+  function stuck() { var l = el('log'); return l.scrollHeight - l.scrollTop - l.clientHeight < 60; }
+  function scrollEnd() { if (el('auto').checked) { var l = el('log'); l.scrollTop = l.scrollHeight; } }
+  function updatePanels(ev) {
+    if (!ev.password || panels[ev.password]) return;
+    panels[ev.password] = true;
+    var o = document.createElement('option'); o.value = ev.password; o.textContent = ev.password;
+    el('panel').appendChild(o);
+  }
+  function setStatus(shown) {
+    var s = el('status');
+    s.className = paused ? 'paused' : 'live';
+    s.textContent = (paused ? 'PAUSED' : 'LIVE') + '  |  showing ' + shown + ' of ' + all.length;
+  }
+  function render() {
+    var frag = document.createDocumentFragment(), n = 0;
+    for (var i = 0; i < all.length; i++) if (matches(all[i])) { frag.appendChild(rowFor(all[i])); n++; }
+    el('log').replaceChildren(frag);
+    setStatus(n); scrollEnd();
+  }
+  async function poll() {
+    if (!token) return;
+    try {
+      var r = await fetch('/admin/live?limit=2000' + (lastSeq ? '&since=' + lastSeq : ''), { headers: hdr() });
+      if (r.status === 401) { token = ''; showLogin('Session expired - log in again.'); return; }
+      var j = await r.json();
+      if (j.latest < lastSeq) { all = []; lastSeq = 0; render(); return; }   // server restarted
+      var nb = {}; (j.bannedIps || []).forEach(function (ip) { nb[ip] = true; });
+      var changed = Object.keys(nb).sort().join() !== Object.keys(banned).sort().join();
+      banned = nb;
+      var fresh = j.events || [];
+      fresh.forEach(function (ev) { all.push(ev); updatePanels(ev); lastSeq = Math.max(lastSeq, ev.seq); });
+      if (all.length > MAXROWS) all.splice(0, all.length - MAXROWS);
+      if (paused) { setStatus(el('log').childNodes.length); return; }
+      if (changed || all.length === fresh.length && !el('log').childNodes.length || fresh.length > 400) { render(); return; }
+      var log = el('log'), keep = stuck() || el('auto').checked, shown = 0;
+      fresh.forEach(function (ev) { if (matches(ev)) { log.appendChild(rowFor(ev)); } });
+      while (log.childNodes.length > MAXROWS) log.removeChild(log.firstChild);
+      setStatus(log.childNodes.length);
+      if (keep) scrollEnd();
+    } catch (e) { el('status').className = 'paused'; el('status').textContent = 'CONNECTION PROBLEM - retrying'; }
+  }
+  function togglePause() {
+    paused = !paused; el('pauseBtn').textContent = paused ? 'Resume' : 'Pause';
+    if (!paused) render(); else setStatus(el('log').childNodes.length);
+  }
+  function clearView() { all = []; el('log').textContent = ''; setStatus(0); }
+  function exportTxt() {
+    var tab = String.fromCharCode(9), nl = String.fromCharCode(10), lines = [];
+    all.forEach(function (ev) { if (matches(ev)) lines.push([new Date(ev.at).toISOString(), ev.password || 'server', ev.ip || '-', ev.event, ev.detail].join(tab)); });
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([lines.join(nl) + nl], { type: 'text/plain' }));
+    a.download = 'interactions-' + Date.now() + '.txt';
+    document.body.appendChild(a); a.click(); a.remove();
+  }
+  async function ban(ip) {
+    var m = el('banMin').value.trim(), why = el('banWhy').value.trim() || 'Banned from live panel';
+    if (!window.confirm('Ban ' + ip + (m ? ' for ' + m + ' minute(s)' : ' permanently') + '?')) return;
+    try {
+      var r = await fetch('/admin/ban', { method: 'POST', headers: hdr(), body: JSON.stringify({ ip: ip, minutes: m ? Number(m) : null, reason: why }) });
+      var j = await r.json();
+      toast(r.ok ? (j.message || 'Banned.') : (j.error || 'Ban failed.'), !r.ok);
+      poll();
+    } catch (e) { toast('Ban request failed: ' + e.message, true); }
+  }
+  async function unban(ip) {
+    try {
+      var r = await fetch('/admin/unban', { method: 'POST', headers: hdr(), body: JSON.stringify({ ip: ip }) });
+      var j = await r.json();
+      toast(r.ok ? (j.removed ? 'Unbanned ' + ip + '.' : ip + ' was not banned.') : (j.error || 'Unban failed.'), !r.ok);
+      poll();
+    } catch (e) { toast('Unban request failed: ' + e.message, true); }
+  }
+  if (token) start(); else showLogin('');
+</script></body></html>`;
+
+app.get('/live', (_req, res) => res.send(LIVE_PAGE));
 
 // Explain unknown paths instead of Express's generic HTML "Cannot POST" page.
 app.use((req, res) => {
